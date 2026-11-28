@@ -817,7 +817,22 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
     sq         = sq > 0.0f ? __builtin_sqrtf(sq) : 0.0f;
     float major = tr2 + sq;  // larger eigenvalue
     major       = major > 0.0f ? __builtin_sqrtf(major) : 0.0f;
-    float foot = major * fp_tex->tex_foot_scale;
+    float minor = tr2 - sq;  // smaller eigenvalue
+    minor       = minor > 0.0f ? __builtin_sqrtf(minor) : 0.0f;
+    // OIIO picks the level from the MINOR axis, not the major one:
+    // compute_miplevels() tests `minorlength * minwh[m] <= 1` to decide where
+    // to stop (texturesys.cpp:1991-1997) and then takes several taps along
+    // the major axis to cover the rest.  Selecting from the major axis here
+    // therefore asked for log2(major/minor) levels too many, which is what made
+    // render-uv's grid sphere look softer than the CPU: on a sphere's warped
+    // uv the footprint is often 2-3x elongated, i.e. 1-1.5 levels of unwanted
+    // blur.  Measured over the LOD bias sweep, the CPU agrees best at exactly
+    // log2(minor).
+    //
+    // With a single trilinear tap the elongated direction is only covered as
+    // far as the level allows, so a degenerate minor (zero-length footprint
+    // axis) falls back to the major one instead of collapsing to mip 0.
+    float foot = (minor > 1.0e-8f ? minor : major) * fp_tex->tex_foot_scale;
     // log2 goes straight to the hardware math instruction: clang lowers
     // __builtin_log2f to `llvm.log2.f32`, and clspv maps every `llvm.log2.*`
     // by name prefix to GLSL.std.450 Log2 (Builtins.cpp:786-788, reached from
