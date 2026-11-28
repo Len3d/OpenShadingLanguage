@@ -3173,14 +3173,20 @@ inline void fill_globals(VK_GLOBAL ShaderGlobals* sg, const SceneView& s,
     float vv   = hit.v;
     Vec3 dPdu  = sub(vb, va);
     Vec3 dPdv  = sub(vc, va);
+    // The corner uvs are kept outside the branch: the screen-space
+    // differentials below are built from the same interpolation weights.
+    bool have_uv = false;
+    float tax = 0.0f, tay = 0.0f, tbx = 0.0f, tby = 0.0f, tcx = 0.0f,
+          tcy = 0.0f;
     if (s.tri_uv) {
         TriangleIndices tuv = load_tri(&s.tri_uv[hit.id]);
         if (tuv.a >= 0 && s.uvs) {
-            float tax = s.uvs[2 * tuv.a + 0], tay = s.uvs[2 * tuv.a + 1];
-            float tbx = s.uvs[2 * tuv.b + 0], tby = s.uvs[2 * tuv.b + 1];
-            float tcx = s.uvs[2 * tuv.c + 0], tcy = s.uvs[2 * tuv.c + 1];
-            uu = (1.0f - hit.u - hit.v) * tax + hit.u * tbx + hit.v * tcx;
-            vv = (1.0f - hit.u - hit.v) * tay + hit.u * tby + hit.v * tcy;
+            tax = s.uvs[2 * tuv.a + 0], tay = s.uvs[2 * tuv.a + 1];
+            tbx = s.uvs[2 * tuv.b + 0], tby = s.uvs[2 * tuv.b + 1];
+            tcx = s.uvs[2 * tuv.c + 0], tcy = s.uvs[2 * tuv.c + 1];
+            uu       = (1.0f - hit.u - hit.v) * tax + hit.u * tbx + hit.v * tcx;
+            vv       = (1.0f - hit.u - hit.v) * tay + hit.u * tby + hit.v * tcy;
+            have_uv  = true;
             // dt02 = ta - tc, dt12 = tb - tc, dp02 = va - vc, dp12 = vb - vc
             float u02x = tax - tcx, u02y = tay - tcy;
             float u12x = tbx - tcx, u12y = tby - tcy;
@@ -3225,10 +3231,38 @@ inline void fill_globals(VK_GLOBAL ShaderGlobals* sg, const SceneView& s,
     // handedness `calculatenormal` crosses dy with dx instead of dx with dy
     // (llvm_ops.cpp:919-926), which turns the bumped normal inside out.
     sg->flipHandedness = dot(cross(dPdx, dPdy), Ns) < 0.0f ? 1 : 0;
-    sg->dudx  = 1.0f / (float)p->width;
-    sg->dudy  = 0.0f;
-    sg->dvdx  = 0.0f;
-    sg->dvdy  = 1.0f / (float)p->height;
+    // u/v differentials.  On the CPU these are the Dual2 differentials of
+    // Scene::uv (raytracer.h:324-341): each triangle corner gets the plane
+    // L = n x (opposite edge), normalised so dot(v_other - v_corner, L) == 1,
+    // and the differential of the interpolated (u,v) is, per corner,
+    // dot(L, dPdx|dPdy) * T_corner.  The previous placeholders here
+    // (dudx = 1/width, dvdy = 1/height) described a whole screen of uv per
+    // pixel, so OIIO's ellipse saw a footprint orders of magnitude too large
+    // and every textured surface was sampled from a far too coarse mip --
+    // the shaderball ground came out visibly blurred.  They stay as the
+    // fallback for geometry that carries no uv at all.
+    float dudx = 1.0f / (float)p->width;
+    float dudy = 0.0f;
+    float dvdx = 0.0f;
+    float dvdy = 1.0f / (float)p->height;
+    if (have_uv) {
+        Vec3 La = cross(Ns, sub(vc, vb));
+        La      = mul(La, 1.0f / dot(sub(va, vb), La));
+        Vec3 Lb = cross(Ns, sub(va, vc));
+        Lb      = mul(Lb, 1.0f / dot(sub(vb, vc), Lb));
+        Vec3 Lc = cross(Ns, sub(vb, va));
+        Lc      = mul(Lc, 1.0f / dot(sub(vc, va), Lc));
+        float xa = dot(La, dPdx), xb = dot(Lb, dPdx), xc = dot(Lc, dPdx);
+        float ya = dot(La, dPdy), yb = dot(Lb, dPdy), yc = dot(Lc, dPdy);
+        dudx     = xa * tax + xb * tbx + xc * tcx;
+        dudy     = ya * tax + yb * tbx + yc * tcx;
+        dvdx     = xa * tay + xb * tby + xc * tcy;
+        dvdy     = ya * tay + yb * tby + yc * tcy;
+    }
+    sg->dudx = dudx;
+    sg->dudy = dudy;
+    sg->dvdx = dvdx;
+    sg->dvdy = dvdy;
     store_vec(&sg->dIdx, mul(orthox, r.spread));
     store_vec(&sg->dIdy, mul(orthoy, r.spread));
     // Surface area of the whole mesh this primitive belongs to.  emitter.osl
