@@ -423,9 +423,37 @@ static llvm::Value* address_base(llvm::Value* p)
 /// True when `p` addresses a closure component's parameter block: that memory
 /// comes from the arena allocator reached through
 /// `osl_allocate[_weighted]_closure_component`.
-static bool is_closure_component_param(llvm::Value* p)
+///
+/// The address chain does not always end at the call.  A two-arm shader body
+/// (the `if (N.y < 0)` a sheen material uses to pick its lobe) builds one
+/// component per arm and merges them through a PHI before the `layer` node
+/// stores them, so the chain reads `gep (phi [%33, %bb_14], [%22, %bb_8])`.
+/// Stopping at the PHI would leave the layer's two handles in the buffer as
+/// pointer values, and the device walker (`collect_closure_entries`) reads
+/// those fields as arena offsets -- it would then follow an absolute address
+/// as if it were a pool offset.  Every arm of the merge has to name a
+/// component for the address to be one, so follow the merge as well.
+static bool is_closure_component_param(llvm::Value* p, int depth = 0)
 {
-    auto* C = llvm::dyn_cast<llvm::CallBase>(address_base(p));
+    using namespace llvm;
+    if (!p || depth > 16)
+        return false;
+    p = address_base(p);
+    if (!p)
+        return false;
+    if (auto* P = dyn_cast<PHINode>(p)) {
+        bool any = false;
+        for (Value* in : P->incoming_values()) {
+            if (!is_closure_component_param(in, depth + 1))
+                return false;
+            any = true;
+        }
+        return any;
+    }
+    if (auto* S = dyn_cast<SelectInst>(p))
+        return is_closure_component_param(S->getTrueValue(), depth + 1)
+               && is_closure_component_param(S->getFalseValue(), depth + 1);
+    auto* C = dyn_cast<CallBase>(p);
     if (!C)
         return false;
     llvm::Value* co = C->getCalledOperand()->stripPointerCasts();
@@ -486,17 +514,60 @@ llvm::Value* Retyper::recreate(llvm::Instruction& I, llvm::IRBuilder<>& B,
     case Instruction::Store: {
         auto& SI = cast<StoreInst>(I);
 
-        // A pointer value stored into the ShadeBlock's closure-root field is
-        // the one shape this backend cannot express: SPIR-V has no variable
-        // pointers, so clspv treats pointer-in-memory as UB (it emits
+        // A pointer value stored into the ShadeBlock's Ci field is the one shape
+        // this backend cannot express: SPIR-V has no variable pointers, so
+        // clspv treats pointer-in-memory as UB (it emits
         // `store i1 true, ptr poison` for a whole module that does it) and
         // aborts with llvm_unreachable in GetArgKindForType() for the small
-        // case.  The device runtime publishes exactly the same fact as a
-        // 32-bit arena offset (arena_set_root() in vulkan_shadeops.cpp), so
-        // this store carries no information the host cannot already get;
-        // dropping it is what makes the module compilable.
+        // case.  The field reads back as an i64 in this module -- by the
+        // shader itself when `Ci` is used as an operand (`layer(Ci, ...)`) and
+        // by the kernel once the shader returns -- so write what the device
+        // walker wants instead: the component's arena offset.
+        //
+        // Dropping the store and relying on the runtime's "root" publish
+        // instead (what this used to do) is wrong whenever anything is
+        // allocated between the assignment and the read.  A sheen body shows
+        // the failure plainly: `Ci = sheen_bsdf(...)` runs before
+        // `layer(Ci, diffuse(N))` allocates its `diffuse` operand, so by the
+        // time the layer node loads `Ci` the published root *is* the layer
+        // node, and the node's `top` handle points at the node itself.  The
+        // device walker (collect_closure_entries / layer_alpha_vk in
+        // vulkan_render.cpp) then follows that handle forever and the driver
+        // answers with a lost device.
         if (SI.getValueOperand()->getType()->isPointerTy()
-            && isShadeBlockByteField(SI.getPointerOperand(), kShadeBlockCiOffset)) {
+            && isShadeBlockByteField(SI.getPointerOperand(),
+                                     kShadeBlockCiOffset)) {
+            llvm::Value* sg = arenaBase();
+            if (sg) {
+                if (getenv("OSL_VULKAN_LEGALIZE_TRACE"))
+                    fprintf(stderr,
+                            "[legalize] converted Ci pointer store to an arena"
+                            " offset\n");
+                llvm::Type* i8  = llvm::Type::getInt8Ty(m_ctx);
+                llvm::Type* i64 = llvm::Type::getInt64Ty(m_ctx);
+                llvm::Value* pool
+                    = B.CreateGEP(i8, sg, B.getInt64(kShadeBlockPoolOffset));
+#if OSL_LLVM_VERSION >= 240
+                llvm::Value* from = B.CreatePtrToAddr(arg(0));
+                llvm::Value* base = B.CreatePtrToAddr(pool);
+                if (from->getType() != i64)
+                    from = B.CreateZExt(from, i64);
+                if (base->getType() != i64)
+                    base = B.CreateZExt(base, i64);
+#else
+                llvm::Value* from = B.CreatePtrToInt(arg(0), i64);
+                llvm::Value* base = B.CreatePtrToInt(pool, i64);
+#endif
+                llvm::Value* rel = B.CreateSub(from, base);
+                // A null closure (`Ci = 0`) has to read as "no closure", not as
+                // an offset far outside the pool.
+                rel = B.CreateSelect(B.CreateICmpEQ(from, B.getInt64(0)),
+                                     B.getInt64(-1), rel);
+                StoreInst* NS = B.CreateStore(rel, arg(1));
+                NS->setAlignment(SI.getAlign());
+                NS->setVolatile(SI.isVolatile());
+                return NS;
+            }
             if (getenv("OSL_VULKAN_LEGALIZE_TRACE"))
                 fprintf(stderr,
                         "[legalize] dropped pointer store to sg+%lld (Ci)\n",
@@ -512,6 +583,8 @@ llvm::Value* Retyper::recreate(llvm::Instruction& I, llvm::IRBuilder<>& B,
         // than leave a pointer value in the buffer for later to trip over.
         if (SI.getValueOperand()->getType()->isPointerTy()
             && is_closure_component_param(SI.getPointerOperand())) {
+            if (getenv("OSL_VULKAN_LEGALIZE_TRACE"))
+                fprintf(stderr, "[legalize] converted closure-param store\n");
             llvm::Value* sg = arenaBase();
             if (sg) {
                 llvm::Type* i8  = llvm::Type::getInt8Ty(m_ctx);

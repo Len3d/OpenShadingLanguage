@@ -589,6 +589,70 @@ fold_inttoptr_geps (llvm::Module& M)
                 add->eraseFromParent();
             ++nfixed;
         }
+        // The same trip, but merged across two branches.  A conditional
+        // parameter write (the sheen `mode` flag, for instance) is emitted once
+        // per branch, and SimplifyCFG then sinks the two stores into a shared
+        // block -- leaving the destination *address* as a `phi i64` of the two
+        // `ptrtoint`-based sums.  Fold that into a `phi ptr` of geps; an
+        // `inttoptr` on a runtime value is `OpConvertUToPtr`, which clspv
+        // answers by printing the pointer type and aborting on the module.
+        for (auto* itp : work) {
+            auto* phi = llvm::dyn_cast<llvm::PHINode>(itp->getOperand(0));
+            if (!phi)
+                continue;
+            std::vector<llvm::Value*> ptrs, offs;
+            bool ok = true;
+            for (unsigned i = 0; i < phi->getNumIncomingValues() && ok; ++i) {
+                auto* a = llvm::dyn_cast<llvm::BinaryOperator>(
+                    phi->getIncomingValue(i));
+                if (!a || a->getOpcode() != llvm::Instruction::Add
+                    || !a->getType()->isIntegerTy(64)) {
+                    ok = false;
+                    break;
+                }
+                llvm::Value* bp = nullptr;
+                llvm::Value* of = nullptr;
+                for (unsigned k = 0; k < 2; ++k) {
+                    llvm::Value* o = a->getOperand(k);
+                    if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(o)) {
+                        if (bp) {
+                            ok = false;
+                            break;
+                        }
+                        bp = pti->getPointerOperand();
+                    } else if (!of) {
+                        of = o;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok || !bp || !of) {
+                    ok = false;
+                    break;
+                }
+                ptrs.push_back(bp);
+                offs.push_back(of);
+            }
+            if (!ok)
+                continue;
+            llvm::PHINode* np = llvm::PHINode::Create(
+                itp->getType(), phi->getNumIncomingValues(), "",
+                phi->getIterator());
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                llvm::IRBuilder<> b(
+                    phi->getIncomingBlock(i)->getTerminator());
+                np->addIncoming(b.CreateGEP(
+                                    llvm::Type::getInt8Ty(M.getContext()),
+                                    ptrs[i], offs[i]),
+                                phi->getIncomingBlock(i));
+            }
+            itp->replaceAllUsesWith(np);
+            itp->eraseFromParent();
+            if (phi->use_empty())
+                phi->eraseFromParent();
+            ++nfixed;
+        }
     }
     return nfixed;
 }

@@ -103,7 +103,9 @@ static_assert(sizeof(ClosureAdd) == 24, "ClosureAdd must be 24 bytes");
 // class:
 //
 //   sg + 216  `renderstate` : i64 offset of the bump cursor (NOT a pointer)
-//   sg + 288  `Ci`          : i64 offset of the root closure (NOT a pointer)
+//   sg + 288  `Ci`          : i64 offset of the shader's output closure
+//                             (written by the shader's own `Ci = ...`)
+//   sg + 312  padding       : arena root hint for the codegen (kOffArenaRoot)
 //   sg + 320  closure_pool  : start of the arena
 //
 // The offsets are the ones asserted in vulkan_abi_check.cpp, so the host ABI
@@ -111,6 +113,20 @@ static_assert(sizeof(ClosureAdd) == 24, "ClosureAdd must be 24 bytes");
 static const unsigned long long kOffRenderstate = 216ull;
 static const unsigned long long kOffCi          = 288ull;
 static const unsigned long long kOffPool        = 320ull;
+
+/// Where the runtime publishes the offset of the component it just allocated.
+///
+/// This is NOT the shader's `Ci` (kOffCi above).  The shader writes `Ci` itself
+/// -- the legalizer turns every pointer store into that field into an i64
+/// arena offset (vulkan_legalize.cpp) -- and an allocation that happens between
+/// an assignment to `Ci` and a later read of it (a `layer(Ci, ...)` whose other
+/// operand is allocated afterwards, for instance) must not clobber what the
+/// shader stored: the node would end up pointing at itself and the device
+/// walker (`collect_closure_entries` in vulkan_render.cpp) would follow it
+/// forever, which the driver reports as a lost device.  The published root is
+/// a hint for the codegen only; park it in the ShadeBlock's padding so nothing
+/// reads it by accident.
+static const unsigned long long kOffArenaRoot = 312ull;
 
 inline long long arena_cursor(const GlobalPtr sg)
 {
@@ -122,11 +138,12 @@ inline void arena_set_cursor(GlobalPtr sg, long long off)
     *(GlobalI64Ptr)((GlobalPtr)sg + kOffRenderstate) = off;
 }
 
-/// Publish the root closure as an offset, so the host never has to follow a
-/// pointer that lives inside the buffer.
+/// Publish the offset of the component just built, for the codegen's
+/// bookkeeping (see kOffArenaRoot: this is deliberately not the shader's
+/// `Ci`).
 inline void arena_set_root(GlobalPtr sg, long long off)
 {
-    *(GlobalI64Ptr)((GlobalPtr)sg + kOffCi) = off;
+    *(GlobalI64Ptr)((GlobalPtr)sg + kOffArenaRoot) = off;
 }
 
 /// Bump `size` bytes out of the arena and return the pointer to them.  The
