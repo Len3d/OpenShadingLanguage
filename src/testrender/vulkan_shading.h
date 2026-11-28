@@ -43,16 +43,25 @@ public:
                      const std::vector<const char*>& entries,
                      std::vector<int>& ids, int threads, std::string& err);
 
-    /// One decoded texture: RGBA32F, the whole mip chain, largest level first.
-    /// `hash` is the ustring hash of the filename, which is exactly what the
-    /// compiled shader passes to osl_texture(), so the device can match it
-    /// without any name table.
+    /// One decoded texture: float32 texels, the whole mip chain, largest level
+    /// first.  `hash` is the ustring hash of the filename, which is exactly
+    /// what the compiled shader passes to osl_texture(), so the device can
+    /// match it without any name table.
+    ///
+    /// `channels` is 3 for an RGB source and 4 when the file carries an alpha.
+    /// Three floats per texel is a quarter less memory than four, and that
+    /// memory is what decides how large a level this path can afford to keep:
+    /// the shaderball ground arrives at 7500x7500, so 25% of the texel budget
+    /// is the difference between a smeared floor and one that reads like the
+    /// CPU reference.
     struct Texture {
         unsigned long long hash = 0;
         int width               = 0;
         int height              = 0;
+        int channels            = 4;
         std::vector<int> level_width, level_height;
-        std::vector<float> rgba;  // all levels, concatenated
+        std::vector<float> rgba;  // all levels, concatenated, `channels` per
+                                  // texel (the name is historical)
     };
 
     /// Replace the device's texture set.  Uploads the table and the texels

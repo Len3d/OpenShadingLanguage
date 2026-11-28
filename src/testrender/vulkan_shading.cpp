@@ -693,9 +693,12 @@ bool VulkanShading::set_textures(const std::vector<Texture>& textures,
         }
         // The device walks the chain itself, assuming each level is half the
         // previous one, so refuse anything that does not have that shape.
+        // Texels hold `t.channels` floats each, so the chain has to match that
+        // stride, not an assumed four.
         size_t expect = 0;
+        int ch        = t.channels >= 1 && t.channels <= 4 ? t.channels : 4;
         for (size_t k = 0; k < t.level_width.size(); ++k) {
-            expect += (size_t)t.level_width[k] * t.level_height[k] * 16;
+            expect += (size_t)t.level_width[k] * t.level_height[k] * ch * 4;
         }
         if (bytes != expect) {
             err = "set_textures: mip chain does not match its level sizes";
@@ -709,7 +712,7 @@ bool VulkanShading::set_textures(const std::vector<Texture>& textures,
         table[i].width    = t.width;
         table[i].height   = t.height;
         table[i].offset   = (long long)cursor;
-        table[i].channels = 4;
+        table[i].channels = ch;
         table[i].nlevels  = (int)t.level_width.size();
         table[i].pad0     = 0;
         table[i].pad1     = 0;

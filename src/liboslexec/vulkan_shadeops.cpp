@@ -781,6 +781,12 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
     const int w      = tab[slot].width;
     const int h      = tab[slot].height;
     const int nlv    = tab[slot].nlevels > 0 ? tab[slot].nlevels : 1;
+    // Texels hold `tch` floats, not always four: the host stores only the
+    // channels the file carries (three for RGB, four when it has an alpha),
+    // which is how the same arena budget holds a level twice as wide.
+    const int tch    = tab[slot].channels >= 1 && tab[slot].channels <= 4
+                          ? tab[slot].channels
+                          : 4;
 
     // Which mip level the CPU would have picked.  The CPU goes through OIIO's
     // TextureSystemImpl::texture_lookup_trilinear_mipmap, which builds the
@@ -854,7 +860,7 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
         long long lv_off = tab[slot].offset;
         int lw = w, lh = h;
         for (int k = 0; k < lv; ++k) {
-            lv_off += (long long)(lw * lh) * 16;
+            lv_off += (long long)(lw * lh) * tch * 4;
             lw = lw > 1 ? lw >> 1 : 1;
             lh = lh > 1 ? lh >> 1 : 1;
         }
@@ -875,14 +881,19 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
         int xa = clampi(x0, 0, lw - 1), xb = clampi(x0 + 1, 0, lw - 1);
         int ya = clampi(y0, 0, lh - 1), yb = clampi(y0 + 1, 0, lh - 1);
 
-        GlobalFloatCPtr p00 = lvl + (ya * lw + xa) * 4;
-        GlobalFloatCPtr p10 = lvl + (ya * lw + xb) * 4;
-        GlobalFloatCPtr p01 = lvl + (yb * lw + xa) * 4;
-        GlobalFloatCPtr p11 = lvl + (yb * lw + xb) * 4;
+        GlobalFloatCPtr p00 = lvl + (ya * lw + xa) * tch;
+        GlobalFloatCPtr p10 = lvl + (ya * lw + xb) * tch;
+        GlobalFloatCPtr p01 = lvl + (yb * lw + xa) * tch;
+        GlobalFloatCPtr p11 = lvl + (yb * lw + xb) * tch;
 
         float* dst = (lv == lod) ? acc0 : acc1;
         for (int c = 0; c < nchannels; ++c) {
-            float c00 = p00[c], c10 = p10[c], c01 = p01[c], c11 = p11[c];
+            // A three-channel texture has no alpha texel; every lookup reports
+            // one, exactly like the host's own RGBA expansion did.
+            float c00 = c < tch ? p00[c] : 1.0f;
+            float c10 = c < tch ? p10[c] : 1.0f;
+            float c01 = c < tch ? p01[c] : 1.0f;
+            float c11 = c < tch ? p11[c] : 1.0f;
             float top = c00 + (c10 - c00) * fx;
             float bot = c01 + (c11 - c01) * fx;
             dst[c]    = top + (bot - top) * fy;
@@ -908,12 +919,15 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
         float fy         = y - (float)y0;
         int xa = clampi(x0, 0, w - 1), xb = clampi(x0 + 1, 0, w - 1);
         int ya = clampi(y0, 0, h - 1), yb = clampi(y0 + 1, 0, h - 1);
-        GlobalFloatCPtr p00 = lvl + (ya * w + xa) * 4;
-        GlobalFloatCPtr p10 = lvl + (ya * w + xb) * 4;
-        GlobalFloatCPtr p01 = lvl + (yb * w + xa) * 4;
-        GlobalFloatCPtr p11 = lvl + (yb * w + xb) * 4;
+        GlobalFloatCPtr p00 = lvl + (ya * w + xa) * tch;
+        GlobalFloatCPtr p10 = lvl + (ya * w + xb) * tch;
+        GlobalFloatCPtr p01 = lvl + (yb * w + xa) * tch;
+        GlobalFloatCPtr p11 = lvl + (yb * w + xb) * tch;
         for (int c = 0; c < nchannels; ++c) {
-            float c00 = p00[c], c10 = p10[c], c01 = p01[c], c11 = p11[c];
+            float c00 = c < tch ? p00[c] : 1.0f;
+            float c10 = c < tch ? p10[c] : 1.0f;
+            float c01 = c < tch ? p01[c] : 1.0f;
+            float c11 = c < tch ? p11[c] : 1.0f;
             float top = c00 + (c10 - c00) * fx;
             float bot = c01 + (c11 - c01) * fx;
             out[c]    = top + (bot - top) * fy;

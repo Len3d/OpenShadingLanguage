@@ -28,6 +28,7 @@ namespace pugi = OIIO::pugi;
 #    include <BSDL/MTX/bsdf_dielectric_impl.h>
 #endif
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -1512,16 +1513,22 @@ SimpleRaytracer::upload_vulkan_textures()
     if (!m_vk || m_vk_texture_names.empty())
         return;
     std::string err;
-    // Half the buffer, leaving the other half for the shade blocks and the
-    // importance table; scenes with a small texture set keep full resolution,
-    // and only the ones that cannot fit are reduced.
+    // Most of the buffer is available to textures; the rest has to hold the
+    // frame layout, which starts at texture_end().  Measured on the set with
+    // the largest footprint together (shaderball: 128x128 aa8, seven 2048^2
+    // walls and a 7500^2 ground), the frame itself needs ~44 MB, so 60% of a
+    // 256 MB buffer leaves room to spare, and the extra 10% is what lets the
+    // ground keep a 1024-texel level instead of 512: at 512 the floor reads
+    // visibly softer than the CPU reference, at 1024 it is indistinguishable
+    // from the 7500^2 original in the report crops.
     const double budget_mb = getenv("OSL_VULKAN_BUFFER_MB")
                                  ? OIIO::Strutil::from_string<double>(
                                        getenv("OSL_VULKAN_BUFFER_MB"))
                                  : 256.0;
-    const int cap = choose_texture_cap(m_vk_texture_names,
-                                       0.5 * budget_mb * 1e6);
+    const int cap = choose_texture_cap(m_vk_texture_names, 0.6 * budget_mb * 1e6);
     std::vector<VulkanShading::Texture> texs;
+    bool trace = getenv("OSL_VULKAN_TEXTURE_TRACE") != nullptr;
+    auto t_begin = std::chrono::steady_clock::now();
     for (const auto& name : m_vk_texture_names) {
         VulkanShading::Texture t;
         t.hash = (unsigned long long)name.hash();
@@ -1532,13 +1539,34 @@ SimpleRaytracer::upload_vulkan_textures()
                     name.c_str());
             continue;
         }
+        if (trace) {
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now()
+                                                      - t_begin)
+                            .count();
+            fprintf(stderr, "[vulkan] decoded %.1f MB in %.2f s (%.2f s total)\n",
+                    (double)t.rgba.size() * sizeof(float) * 1e-6, dt, dt);
+        }
         texs.push_back(std::move(t));
     }
+    auto t_set = std::chrono::steady_clock::now();
     if (!m_vk->set_textures(texs, err))
         fprintf(stderr, "[vulkan] texture upload failed: %s\n", err.c_str());
     else
         fprintf(stderr, "[vulkan] %zu texture(s) uploaded to the device\n",
                 texs.size());
+    if (trace) {
+        double dt
+            = std::chrono::duration<double>(std::chrono::steady_clock::now()
+                                            - t_set)
+                  .count();
+        double all = std::chrono::duration<double>(std::chrono::steady_clock::now()
+                                                   - t_begin)
+                         .count();
+        fprintf(stderr,
+                "[vulkan] texture set: %.2f s to decode, %.2f s to upload, "
+                "%.2f s total\n",
+                all - dt, dt, all);
+    }
 }
 
 
@@ -1551,8 +1579,8 @@ SimpleRaytracer::upload_vulkan_textures()
 /// black).
 ///
 /// The cap is therefore chosen per scene instead of being a constant: the
-/// textures keep their own resolution whenever the whole set fits in half the
-/// buffer, and only a set that does not fit is reduced (uniformly, so every
+/// textures keep their own resolution whenever the whole set fits in the
+/// budget, and only a set that does not fit is reduced (uniformly, so every
 /// texture keeps the same ratio between its texel size and the CPU's).  This
 /// matters for more than sharpness: a downscaled environment map moves its hot
 /// spots by a fraction of a texel, and with `render-raytypes`' 4-sample
@@ -1561,12 +1589,14 @@ SimpleRaytracer::upload_vulkan_textures()
 static const int kTexBaseMax = 2048;
 
 
-// Bytes one texture occupies on the device at a given base cap: the RGBA32F
-// levels of a chain, which is 4/3 of the base level.
+// Bytes one texture occupies on the device at a given base cap: the levels of
+// a chain, 4/3 of the base level, with `nchans` floats per texel.  The texel
+// count is the place to save room: three channels instead of four holds a
+// level sqrt(4/3) wider for the same bytes, and the shaderball walls ship as
+// RGB, so that is what the alpha-less case gets.
 static double
 texture_chain_bytes(int w, int h, int cap, int nchans = 4)
 {
-    (void)nchans;
     int nw = w, nh = h;
     int big = w > h ? w : h;
     if (big > cap) {
@@ -1583,13 +1613,14 @@ texture_chain_bytes(int w, int h, int cap, int nchans = 4)
     if (nh < 1)
         nh = 1;
     double bytes = 0.0, area = (double)nw * (double)nh;
+    double texel = 4.0 * (double)nchans;
     while (nw > 1 || nh > 1) {
-        bytes += area * 16.0;
+        bytes += area * texel;
         nw = nw > 1 ? nw / 2 : 1;
         nh = nh > 1 ? nh / 2 : 1;
         area = (double)nw * (double)nh;
     }
-    bytes += area * 16.0;
+    bytes += area * texel;
     return bytes;
 }
 
@@ -1601,20 +1632,24 @@ static int
 choose_texture_cap(const std::vector<ustring>& names, double budget)
 {
     std::vector<std::pair<int, int>> sizes;
+    std::vector<int> chans;
     sizes.reserve(names.size());
     for (const auto& name : names) {
-        int w = 0, h = 0;
+        int w = 0, h = 0, ch = 3;
         if (auto in = OIIO::ImageInput::open(name.string())) {
             const OIIO::ImageSpec& spec = in->spec();
             w = spec.width, h = spec.height;
+            ch = spec.nchannels >= 4 ? 4 : 3;
         }
         sizes.push_back({ w, h });
+        chans.push_back(ch);
     }
     for (int cap = kTexBaseMax; cap >= 128; cap /= 2) {
         double total = 0.0;
-        for (const auto& s : sizes)
-            if (s.first > 0 && s.second > 0)
-                total += texture_chain_bytes(s.first, s.second, cap);
+        for (size_t i = 0; i < sizes.size(); ++i)
+            if (sizes[i].first > 0 && sizes[i].second > 0)
+                total += texture_chain_bytes(sizes[i].first, sizes[i].second,
+                                             cap, chans[i]);
         if (total <= budget || cap == 128) {
             if (getenv("OSL_VULKAN_TEXTURE_TRACE"))
                 fprintf(stderr,
@@ -1677,29 +1712,37 @@ decode_texture(const std::string& filename, VulkanShading::Texture& out,
         fprintf(stderr, "[vulkan] texture %s: %dx%d -> %dx%d (mip chain)\n",
                 filename.c_str(), w, h, nw, nh);
 
-    // Level 0: expand whatever channel count the file has to RGBA.
+    // Level 0: expand whatever channel count the file has to the three
+    // colour channels this path samples, and keep the alpha only when the
+    // file really has one.  Storing three floats instead of four for the
+    // alpha-less textures (nearly all of them) is what buys the base
+    // resolution below: the same budget then holds a level twice as wide,
+    // which is the difference between a smeared and a sharp ground plane.
     out.width  = nw;
     out.height = nh;
     out.level_width.clear();
     out.level_height.clear();
     out.rgba.clear();
-    int nchans        = src.nchannels();
+    int nchans   = src.nchannels();
+    int ch       = nchans >= 4 ? 4 : 3;
+    out.channels = ch;
     int lw = nw, lh = nh;
     out.level_width.push_back(lw);
     out.level_height.push_back(lh);
-    out.rgba.resize((size_t)lw * lh * 4);
+    out.rgba.resize((size_t)lw * lh * ch);
     {
         // Go through the iterator rather than pixeladdr: it also handles a
         // scanline-backed buffer whose rows are not contiguous in memory.
         const int xbeg = src.roi().xbegin, ybeg = src.roi().ybegin;
         OIIO::ImageBuf::ConstIterator<float> it(src);
         for (; !it.done(); ++it) {
-            size_t idx = ((size_t)(it.y() - ybeg) * lw + (it.x() - xbeg)) * 4;
+            size_t idx = ((size_t)(it.y() - ybeg) * lw + (it.x() - xbeg)) * ch;
             float* dst = out.rgba.data() + idx;
             dst[0]     = it[0];
             dst[1]     = nchans > 1 ? it[1] : it[0];
             dst[2]     = nchans > 2 ? it[2] : it[0];
-            dst[3]     = nchans > 3 ? it[3] : 1.0f;
+            if (ch == 4)
+                dst[3] = it[3];
         }
     }
 
@@ -1708,21 +1751,21 @@ decode_texture(const std::string& filename, VulkanShading::Texture& out,
         int pw = lw, ph = lh;
         lw = pw > 1 ? pw / 2 : 1;
         lh = ph > 1 ? ph / 2 : 1;
-        size_t prev_off = out.rgba.size() - (size_t)pw * ph * 4;
+        size_t prev_off = out.rgba.size() - (size_t)pw * ph * ch;
         size_t off0     = out.rgba.size();
-        out.rgba.resize(off0 + (size_t)lw * lh * 4);
+        out.rgba.resize(off0 + (size_t)lw * lh * ch);
         const float* p = out.rgba.data() + prev_off;
         float* cur     = out.rgba.data() + off0;
         for (int y = 0; y < lh; ++y) {
             int y0 = 2 * y, y1 = 2 * y + 1 < ph ? 2 * y + 1 : ph - 1;
             for (int x = 0; x < lw; ++x) {
                 int x0 = 2 * x, x1 = 2 * x + 1 < pw ? 2 * x + 1 : pw - 1;
-                const float* a = p + ((size_t)y0 * pw + x0) * 4;
-                const float* b = p + ((size_t)y0 * pw + x1) * 4;
-                const float* c = p + ((size_t)y1 * pw + x0) * 4;
-                const float* d = p + ((size_t)y1 * pw + x1) * 4;
-                float* o       = cur + ((size_t)y * lw + x) * 4;
-                for (int k = 0; k < 4; ++k)
+                const float* a = p + ((size_t)y0 * pw + x0) * ch;
+                const float* b = p + ((size_t)y0 * pw + x1) * ch;
+                const float* c = p + ((size_t)y1 * pw + x0) * ch;
+                const float* d = p + ((size_t)y1 * pw + x1) * ch;
+                float* o       = cur + ((size_t)y * lw + x) * ch;
+                for (int k = 0; k < ch; ++k)
                     o[k] = 0.25f * (a[k] + b[k] + c[k] + d[k]);
             }
         }
