@@ -1578,6 +1578,67 @@ inline void on_sample_vk (const ClosureEntryVK& p, const Vec3& wo, float rx,
     on_eval_vk (p, wo, wi, weight, pdf);
 }
 
+/// `BurleyDiffuseLobe::fresnel` (bsdf_burley_diffuse_impl.h:28-33): BSDL's
+/// `LERP(pown<5>(x), 1.0f, F90)` with `x = clamp(1 - cos_theta, 0, 1)` is
+/// `(1 - x^5) + x^5 * F90`, i.e. 1 at normal incidence falling to `F90` at
+/// grazing -- the retro-reflective half of Burley's model, *not* Schlick's
+/// Fresnel, which runs the other way.
+inline float burley_fresnel_vk (float cos_theta, float F90)
+{
+    float x = 1.0f - cos_theta;
+    x       = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
+    const float x2 = x * x;
+    const float x5 = x2 * x2 * x;
+    return 1.0f + (F90 - 1.0f) * x5;
+}
+
+/// `BurleyDiffuseLobe::eval_impl` (bsdf_burley_diffuse_impl.h:36-58), device
+/// side, in the lobe's own frame: `f = albedo * fresnel(cosNI, F90) *
+/// fresnel(cosNO, F90)` with `F90 = 0.5 + 2*roughness*cosHI^2`, and the
+/// direction pdf stays Lambert's `cosNI/pi` because the lobe is cosine sampled.
+/// `cosHI` is the cosine against the half vector `wi + wo`, which is what makes
+/// the lobe gain energy at grazing angles instead of losing it.
+inline void burley_eval_vk (const ClosureEntryVK& p, const Vec3& wo,
+                            const Vec3& wi, Vec3& weight, float& pdf)
+{
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    Vec3 N = visible_normal_vk (wo, p.N);
+    const float cosNO = dot (N, wo);
+    const float cosNI = dot (N, wi);
+    if (!(cosNO > 0.0f) || !(cosNI > 0.0f))
+        return;  // the lobe frame's `wo.z <= 0 || wi.z <= 0`
+    Vec3 H = add (wi, wo);
+    float mx = __builtin_fabsf (H.x);
+    const float my = __builtin_fabsf (H.y), mz = __builtin_fabsf (H.z);
+    mx = my > mx ? my : mx;
+    mx = mz > mx ? mz : mx;
+    if (mx < 1e-4f)  // MAX_ABS_XYZ(H) < EPSILON
+        return;
+    H           = normalize (H);
+    float cosHI = dot (wi, H);
+    cosHI       = cosHI < 0.0f ? 0.0f : (cosHI > 1.0f ? 1.0f : cosHI);
+    const float F90 = 0.5f + 2.0f * p.xalpha * cosHI * cosHI;
+    const float k   = burley_fresnel_vk (cosNI, F90)
+                      * burley_fresnel_vk (cosNO, F90);
+    weight = mul (p.albedo_tint, k);
+    pdf    = cosNI * 0.31830988618f;
+}
+
+/// `BurleyDiffuseLobe::sample_impl` (bsdf_burley_diffuse_impl.h:60-70): the
+/// cosine hemisphere about the lobe's visible normal, then `eval` there -- so
+/// the weight carries the Burley term and the pdf is still Lambert's.
+inline void burley_sample_vk (const ClosureEntryVK& p, const Vec3& wo, float rx,
+                              float ry, Vec3& wi, Vec3& weight, float& pdf)
+{
+    Vec3 N = visible_normal_vk (wo, p.N);
+    Vec3 u, v;
+    pixar_frame (N, u, v);
+    Vec3 l = cos_hemisphere_local_vk (rx, ry);
+    wi     = add (add (mul (u, l.x), mul (v, l.y)), mul (N, l.z));
+    burley_eval_vk (p, wo, wi, weight, pdf);
+}
+
 /// BSDL's uniform-hemisphere mapper (tools.h:281-299): the same Clarberg
 /// quadrant map as the cosine one, then the uniform-hemisphere z.  Sheen samples
 /// its lobe with it (`SheenMicrofacet::sample`, bsdf_sheen_impl.h:172-179).
@@ -1817,6 +1878,14 @@ static const int MX_ANISOTROPIC_VDF_ID_VK = 25;
 /// It is anisotropic in *direction* like `oren_nayar(N, sigma)` above, so it
 /// cannot ride on the accumulated albedo either.
 static const int MX_OREN_NAYAR_DIFFUSE_ID_VK = 15;
+
+/// `burley_diffuse_bsdf` (shading.h:43, MX_BURLEY_DIFFUSE_ID): BSDL's
+/// `mtx::BurleyDiffuseLobe` -- Lambert's cosine lobe times the Disney/Burley
+/// retro-reflection term (`bsdf_burley_diffuse_impl.h:36-70`), cosine sampled.
+/// Its tint lives in the closure *parameter block* (`Data::albedo`), not in
+/// the branch weight, so it cannot ride on the accumulated albedo either: the
+/// two only coincide when a shader leaves `Cs` at one.
+static const int MX_BURLEY_DIFFUSE_ID_VK = 16;
 
 /// `sheen_bsdf` (shading.h:46, MX_SHEEN_ID): BSDL's `mtx::SheenLobe`, the
 /// Conty-Kulla production sheen BRDF (`bsdf_sheen_impl.h:90-202`).  Default mode
@@ -2545,6 +2614,31 @@ static const int FRESNEL_REFLECTION_ID_VK = 10;
 /// the mirrors these are delta closures -- one outgoing direction, infinite pdf.
 static const int REFRACTION_ID_VK  = 11;
 static const int TRANSPARENT_ID_VK = 12;
+/// `mx_transparent` (21) is the MaterialX spelling of the same lobe: the CPU
+/// turns it into a `Transparent` as well (shading.cpp:1601-1604).
+static const int MX_TRANSPARENT_ID_VK = 21;
+
+/// The MaterialX closures this kernel does not model: `mx_generalized_schlick`
+/// (19), `mx_translucent` (20), `mx_subsurface` (22) and the SPI thin layer
+/// (28).  The CPU builds a real BSDL lobe for each of them; the device flattens
+/// them onto the Lambert component instead, which is exactly what the two-slot
+/// kernel's accumulated-albedo shortcut did -- and is closer to the truth than
+/// dropping them: a family the sampler refuses turns every path on that
+/// material into a dead one (a black furnace).
+///
+/// `mx_burley_diffuse` (16) is no longer in this list: it is modelled properly
+/// by `burley_eval_vk`, which is the only way to match the CPU, since Burley's
+/// tint lives in the closure parameter block and its eval brightens at grazing
+/// angles instead of following Lambert.
+///
+/// Rewriting the id at flatten time rather than adding a branch to
+/// `component_eval` / `lobe_sample_vk` keeps those call sites free of a lobe
+/// apiece for the families still unmodelled.
+inline bool
+closure_is_lambert_fallback_vk (int id)
+{
+    return id == 19 || id == 20 || id == 22 || id == 28;
+}
 
 // ---- compile-time closure sets ---------------------------------------------
 //
@@ -2724,6 +2818,17 @@ fill_closure_entry (ClosureEntryVK& e, int id, long long off, const Vec3& w,
         e.albedo_tint = load_vec ((GlobalCVec3)(node + 28));
         e.xalpha      = *(VK_GLOBAL const float*)(node + 40);
         e.mode        = *(VK_GLOBAL const int*)(node + 44);
+    } else if (id == MX_BURLEY_DIFFUSE_ID_VK) {
+        // mtx::BurleyDiffuseLobe::Data (bsdf_burley_diffuse_decl.h:17-23) has
+        // the same shape as the Oren-Nayar one and is likewise not a
+        // LayeredData: N (16), albedo (28), roughness (40), label (44).  The
+        // CPU clamps the roughness when it builds the lobe
+        // (bsdf_burley_diffuse_impl.h:22), so the F90 term sees the same
+        // value on both sides.
+        e.N           = load_vec ((GlobalCVec3)(node + 16));
+        e.albedo_tint = load_vec ((GlobalCVec3)(node + 28));
+        const float r = *(VK_GLOBAL const float*)(node + 40);
+        e.xalpha      = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
     }
 }
 
@@ -3751,9 +3856,18 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
             // dielectric survives it -- not the reflection, not the refraction
             // -- the ray simply passes through the surface, which is what makes
             // the nested spheres of the glass scenes caustic differently.
-            const int leaf = (falsesect && id == MX_DIELECTRIC_ID_VK)
-                                 ? TRANSPARENT_ID_VK
-                                 : id;
+            // `mx_transparent` is the same delta lobe as `transparent`, and the
+            // families the device does not model are flattened onto the Lambert
+            // component (`closure_is_lambert_fallback_vk`).  Rewriting the id
+            // here keeps `component_eval` / `lobe_sample_vk` free of branches
+            // the huge Burley kernel cannot afford.
+            int leaf = (falsesect && id == MX_DIELECTRIC_ID_VK)
+                           ? TRANSPARENT_ID_VK
+                           : id;
+            if (leaf == MX_TRANSPARENT_ID_VK)
+                leaf = TRANSPARENT_ID_VK;
+            else if (closure_is_lambert_fallback_vk (leaf))
+                leaf = DIFFUSE_ID_VK;
             if (n < kClosureSlots) {
                 ClosureEntryVK e;
                 fill_closure_entry (e, leaf, cur, bw, node, backside);
@@ -3881,6 +3995,13 @@ inline Vec3 closure_entry_albedo (VK_GLOBAL const FrameParams* fp,
             // the closure's own `albedo` parameter, angle independent.
             return mulv (e.w, e.albedo_tint);
         }
+        if (e.id == MX_BURLEY_DIFFUSE_ID_VK) {
+            // `albedo_impl()` is `diff_albedo` (bsdf_burley_diffuse_decl.h:42):
+            // also the closure's own `albedo` parameter.  The retro-reflection
+            // term only redistributes energy over directions, so the lobe's
+            // albedo is the tint whatever the roughness.
+            return mulv (e.w, e.albedo_tint);
+        }
     }
     return e.w;
 }
@@ -3998,6 +4119,13 @@ inline Vec3 component_eval (VK_GLOBAL const FrameParams* fp,
             Vec3 lw;
             float lp = 0.0f;
             mx_on_eval_vk (e, wov, wi, lw, lp);
+            pdf = lp;
+            return mulv (e.w, lw);
+        }
+        if (e.id == MX_BURLEY_DIFFUSE_ID_VK) {
+            Vec3 lw;
+            float lp = 0.0f;
+            burley_eval_vk (e, wov, wi, lw, lp);
             pdf = lp;
             return mulv (e.w, lw);
         }
@@ -4190,6 +4318,11 @@ inline int lobe_sample_vk (VK_GLOBAL const FrameParams* fp,
         }
         if (e.id == MX_OREN_NAYAR_DIFFUSE_ID_VK) {
             mx_on_sample_vk (e, wov, u1, ry, wi, sw, spdf);
+            lobe_rough = 1.0f;  // `Base(lobe, N, 1.0f, ...)`
+            return 1;
+        }
+        if (e.id == MX_BURLEY_DIFFUSE_ID_VK) {
+            burley_sample_vk (e, wov, u1, ry, wi, sw, spdf);
             lobe_rough = 1.0f;  // `Base(lobe, N, 1.0f, ...)`
             return 1;
         }
