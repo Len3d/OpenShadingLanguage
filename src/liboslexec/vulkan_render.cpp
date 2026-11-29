@@ -5116,6 +5116,18 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                                                                     pc);
                                 spdf     = pc;
                                 sw       = mk(1.0f, 1.0f, 1.0f);
+                                // `Diffuse::sample` reports roughness 1
+                                // (shading.cpp:316): a Lambert lobe is by
+                                // definition fully rough, so the path is
+                                // "rough" from here on.  That is not cosmetic
+                                // -- `regularize_roughness` widens the *next*
+                                // glossy lobe to alpha 1 whenever it sees a
+                                // path roughness of 1, which is what turns the
+                                // glass seen through a diffuse bounce into a
+                                // broad refracted smear.  Leaving this at 0
+                                // keeps the glass sharp and makes the floor
+                                // caustics far too concentrated.
+                                lobe_rough = 1.0f;
                             } else {
                                 break;  // this lobe cannot be sampled
                             }
@@ -5220,6 +5232,10 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                     float pdf_cos = 0.0f;
                     wi            = sample_cosine_hemisphere(n, rx, s3.y, pdf_cos);
                     bsdf_pdf      = pdf_cos;
+                    // A pure-diffuse material lands here rather than in the
+                    // mixture above; `Diffuse::sample` reports roughness 1
+                    // either way (shading.cpp:316).
+                    lobe_rough = 1.0f;
                 } else {
                     break;  // no family in this kernel can sample this BSDF
                 }
