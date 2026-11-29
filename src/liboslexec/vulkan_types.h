@@ -427,6 +427,15 @@ struct FrameParams {
     /// whose top is a dielectric.  The *other* dielectric E_ms, the one the
     /// Turquin lobe itself multiplies in, is the mini-GGX table above.
     float mx_dielec_energy[32 * 16 * 16];
+    /// `mtx::DielectricBothFront` / `DielectricBothBack` energy tables, same
+    /// layout (32 fresnel rows, 16 roughness rows, 16 cosines) and same source
+    /// (`BSDL/MTX/bsdf_dielectric_both{front,back}_luts.h`).  A transmissive
+    /// dielectric lobe is the *combination* of a reflection and a refraction
+    /// half, so the table that drives its `1/(1-E_ms)` renormalisation is
+    /// tabulated over both halves, per side of the surface.  They are only
+    /// read for `Ct != 0` (bsdf_dielectric_impl.h:266-276).
+    float mx_dielec_bothfront[32 * 16 * 16];
+    float mx_dielec_bothback[32 * 16 * 16];
 };
 
 /// Where FrameParams sits: the first bytes of the buffer, so the kernel can

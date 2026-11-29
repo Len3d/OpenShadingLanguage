@@ -1167,8 +1167,9 @@ struct ClosureEntryVK {
     Vec3 ext;              ///< conductor: extinction (the imaginary part)
     Vec3 refl_tint;        ///< dielectric: reflection tint (Cr)
     Vec3 refr_tint;        ///< dielectric: transmission tint (Ct); non-black
-                           ///< means the lobe also refracts, which this kernel
-                           ///< does not model yet
+                           ///< means the lobe also refracts
+    int backside;   ///< hit was backfacing (sg->backfacing): the dielectric's
+                    ///< eta and energy table are picked by it
     long long off;  ///< arena offset of the node, for parameters read on demand
 };
 
@@ -1591,11 +1592,11 @@ inline void on_sample_vk (const ClosureEntryVK& p, const Vec3& wo, float rx,
 // stays the plain closure weight and the colour arrives with the sampled
 // weight.
 static const int MX_CONDUCTOR_ID_VK = 18;
-/// `dielectric_bsdf`'s closure id (shading.h:46, MX_DIELECTRIC_ID).  Only the
-/// reflection-only flavor is modelled on the device: with a non-black
-/// transmission tint the lobe also refracts, and a transmitted ray leaves the
-/// surface side the wavefront sampler assumes, so those components still fall
-/// back to what they did before (see the sample chain's last branch).
+/// `dielectric_bsdf`'s closure id (shading.h:46, MX_DIELECTRIC_ID).  Both
+/// flavours are modelled: with a transmission tint the lobe is the two-lobe
+/// GGX mixture of `DielectricBSDF` (reflection + refraction, energy
+/// renormalised by the both-front/both-back table), without one it reduces to
+/// the Turquin multiple-scattering reflection.
 static const int MX_DIELECTRIC_ID_VK = 17;
 
 /// `layer`'s closure id (shading.h:47, MX_LAYER_ID).  A layer is not a lobe of
@@ -1604,6 +1605,13 @@ static const int MX_DIELECTRIC_ID_VK = 17;
 /// (testrender/shading.cpp:1314-1325) and so must this one -- a layer left as a
 /// leaf hides every closure inside it behind an id no family implements.
 static const int MX_LAYER_ID_VK = 27;
+
+/// `medium_vdf`'s closure id (shading.h:55, MX_MEDIUM_VDF_ID).  Not a BSDF at
+/// all: besides carrying a participating medium it is the closure that hands
+/// the *IOR* to the dielectric surfaces around it, and every scene here builds
+/// it as a vacuum (shading.cpp:1354-1362), so it contributes no radiance and
+/// is skipped when the flattened closure list is built.
+static const int MX_MEDIUM_VDF_ID_VK = 26;
 
 /// `GGXDist` (microfacet_tools_decl.h:13-47): the anisotropic GGX slope
 /// distribution, built from MaterialX's raw x/y roughness the way
@@ -1944,36 +1952,52 @@ inline float dielec_table_index (float eta)
     return __builtin_sqrtf (vk_clampf (x, 0.0f, 1.0f));
 }
 
-/// One (fresnel row, roughness row) of the dielectric energy table, sampled at
+/// One entry of the dielectric energy tables.  `sel` picks the table: 0 is
+/// `DielectricReflFront` (reflection-only lobes), 1 `DielectricBothFront` and 2
+/// `DielectricBothBack` (transmissive ones, per side of the surface).  A
+/// straight-line pick of the *value* rather than of a pointer keeps clspv from
+/// emitting the Function pointer arithmetic Intel's compiler aborts on.
+inline float mx_diel_tbl_vk (VK_GLOBAL const FrameParams* fp, int sel, int i)
+{
+    if (sel == 1)
+        return fp->mx_dielec_bothfront[i];
+    if (sel == 2)
+        return fp->mx_dielec_bothback[i];
+    return fp->mx_dielec_energy[i];
+}
+
+
+/// One (fresnel row, roughness row) of a dielectric energy table, sampled at
 /// cosine `c` over the table's own cosine spacing -- the same interpolation
 /// `mx_emiss_vk` does, one row at a time.
-inline float mx_diel_row_vk (VK_GLOBAL const FrameParams* fp, int frow,
+inline float mx_diel_row_vk (VK_GLOBAL const FrameParams* fp, int sel, int frow,
                              int rrow, float c)
 {
 #pragma clang fp contract(off)
     const int Nc   = 16;
     const int base = (frow * 16 + rrow) * Nc;
     if (c <= 1e-6f)
-        return fp->mx_dielec_energy[base];
+        return mx_diel_tbl_vk (fp, sel, base);
     float cos0 = 1e-6f;
     for (int i = 1; i < Nc; ++i) {
         const float cos1 = bmaxf ((float)i * (1.0f / 15.0f), 1e-6f);
         if (c < cos1) {
             const float t = (c - cos0) / (cos1 - cos0);
-            const float a = fp->mx_dielec_energy[base + i - 1];
-            const float b = fp->mx_dielec_energy[base + i];
+            const float a = mx_diel_tbl_vk (fp, sel, base + i - 1);
+            const float b = mx_diel_tbl_vk (fp, sel, base + i);
             return a + (b - a) * t;
         }
         cos0 = cos1;
     }
-    return fp->mx_dielec_energy[base + Nc - 1];
+    return mx_diel_tbl_vk (fp, sel, base + Nc - 1);
 }
 
-/// `TabulatedEnergyCurve<DielectricReflFront>::Emiss_eval`
-/// (microfacet_tools_impl.h:113-210) with the table's 32 fresnel rows and 16
-/// roughness rows: bilinear in (fresnel index, roughness), then in cosine.
-inline float mx_emiss_diel_vk (VK_GLOBAL const FrameParams* fp, float roughness,
-                               float fresnel_index, float c)
+
+/// `TabulatedEnergyCurve<...>::Emiss_eval` (microfacet_tools_impl.h:113-210)
+/// with the tables' 32 fresnel rows and 16 roughness rows: bilinear in
+/// (fresnel index, roughness), then in cosine.
+inline float mx_emiss_diel_vk (VK_GLOBAL const FrameParams* fp, int sel,
+                               float roughness, float fresnel_index, float c)
 {
 #pragma clang fp contract(off)
     float rf = roughness * 15.0f;
@@ -1986,10 +2010,10 @@ inline float mx_emiss_diel_vk (VK_GLOBAL const FrameParams* fp, float roughness,
     fa       = fa < 0 ? 0 : (fa > 31 ? 31 : fa);
     int fb   = fa + 1 < 31 ? fa + 1 : 31;
     ff -= (float)fa;
-    const float e00 = mx_diel_row_vk (fp, fa, ra, c);
-    const float e01 = mx_diel_row_vk (fp, fa, rb, c);
-    const float e10 = mx_diel_row_vk (fp, fb, ra, c);
-    const float e11 = mx_diel_row_vk (fp, fb, rb, c);
+    const float e00 = mx_diel_row_vk (fp, sel, fa, ra, c);
+    const float e01 = mx_diel_row_vk (fp, sel, fa, rb, c);
+    const float e10 = mx_diel_row_vk (fp, sel, fb, ra, c);
+    const float e11 = mx_diel_row_vk (fp, sel, fb, rb, c);
     const float lo  = e00 + (e01 - e00) * rf;
     const float hi  = e10 + (e11 - e10) * rf;
     return lo + (hi - lo) * ff;
@@ -2005,20 +2029,29 @@ inline float mx_emiss_diel_vk (VK_GLOBAL const FrameParams* fp, float roughness,
 /// `mx_dielectric_eval_vk` reads from `fp->mx_energy`.  Same roughness and
 /// anisotropy parameterisation as that one.
 inline float dielec_lobe_E_ms (VK_GLOBAL const FrameParams* fp, const Vec3& N,
-                               const Vec3& Ng, const Vec3& wo, float xalpha,
-                               float yalpha, float eta, float path_rough)
+                        const Vec3& wo, float xalpha, float yalpha, float eta,
+                        float path_rough, int backside)
 {
 #pragma clang fp contract(off)
-    const GgxVK d      = ggx_make (xalpha, yalpha, path_rough);
-    const float cosNO  = dot (N, wo);
-    const int backside = dot (Ng, wo) < 0.0f;
-    const float fidx   = dielec_table_index (dielec_eta (eta, backside));
-    return mx_emiss_diel_vk (fp, d.roughness, fidx,
+    const GgxVK d     = ggx_make (xalpha, yalpha, path_rough);
+    const float cosNO = dot (N, wo);
+    const float fidx  = dielec_table_index (dielec_eta (eta, backside));
+    return mx_emiss_diel_vk (fp, 0, d.roughness, fidx,
                              cosNO > 0.0f ? cosNO : 0.0f);
 }
 
-/// `eval_turquin_microms_reflection` for a dielectric Fresnel, wrapped in
-/// `DielectricLobe::eval_impl`: the tint (Cr) multiplies the lobe value.
+/// `DielectricLobe::eval_impl` for both flavours.
+///
+/// Without a transmission tint the lobe is the Turquin multiple-scattering
+/// reflection the conductor also uses, with a scalar Fresnel (`eval_turquin`
+/// `_microms_reflection`, microfacet_tools_impl.h:341-372).
+///
+/// With one (`dorefr`), `DielectricBSDF::eval` (bsdf_dielectric_impl.h:120-189)
+/// is a *two-lobe* GGX mixture that does not use Turquin at all: each
+/// half (reflection for `wi.z > 0`, refraction for `wi.z < 0`) is the plain
+/// microfacet lobe with the bounded-VNDF density of Eto & Tokuyoshi, weighted
+/// by the Fresnel and by its complementary probability, and the whole result
+/// renormalised by `1/max(0.01, 1 - E_ms)` out of the both-side table.
 inline void mx_dielectric_eval_vk (VK_GLOBAL const FrameParams* fp,
                                    const ClosureEntryVK& p, const Vec3& wo,
                                    const Vec3& wi, Vec3& weight, float& pdf,
@@ -2032,32 +2065,102 @@ inline void mx_dielectric_eval_vk (VK_GLOBAL const FrameParams* fp,
     mx_conductor_frame (N, p.U, X, Y);
     const Vec3 woL = mk (dot (wo, X), dot (wo, Y), dot (wo, N));
     const Vec3 wiL = mk (dot (wi, X), dot (wi, Y), dot (wi, N));
-    if (!(woL.z > 0.0f) || !(wiL.z > 0.0f))
+    if (!(woL.z > 0.0f))
         return;
-    const int backside = dot (p.N, wo) < 0.0f;
-    const float eta    = dielec_eta (p.eta, backside);
-    const GgxVK d      = ggx_make (p.xalpha, p.yalpha, path_rough);
-    const Vec3 mh      = normalize (add (woL, wiL));
-    const float cosMO  = dot (mh, woL);
-    const float D      = ggx_D_vk (d, mh);
-    const float DrD    = ggx_D_refl_D_vk (d, woL, mh);
-    const float D_refl = DrD * D;
-    const float G1     = ggx_G1_vk (d, woL);
-    pdf                = D_refl / (4.0f * woL.z);
-    const float out    = ggx_G2_G1_vk (d, wiL, woL) * G1 / DrD;
-    const float F      = dielec_fresnel (cosMO, eta);
-    const float E_ms   = mx_emiss_vk (fp, d.roughness, woL.z);
-    const float msf    = E_ms / bmaxf (0.01f, 1.0f - E_ms);
-    // Turquin eq. 16, then the dielectric tint (get_tint(wi.z) = refl_tint for
-    // a reflected direction).
-    const float lobe = F * (1.0f + F * msf) * out;
-    weight           = mul (p.refl_tint, lobe);
+    const float eta   = dielec_eta (p.eta, p.backside);
+    const GgxVK d     = ggx_make (p.xalpha, p.yalpha, path_rough);
+    const int dorefl = (p.refl_tint.x > 0.0f || p.refl_tint.y > 0.0f
+                        || p.refl_tint.z > 0.0f)
+                           ? 1
+                           : 0;
+    const int dorefr = (p.refr_tint.x > 0.0f || p.refr_tint.y > 0.0f
+                        || p.refr_tint.z > 0.0f)
+                           ? 1
+                           : 0;
+    if (!dorefl && !dorefr)
+        return;
+    if (!dorefr) {
+        if (!(wiL.z > 0.0f))
+            return;
+        const Vec3 mh      = normalize (add (woL, wiL));
+        const float cosMO  = dot (mh, woL);
+        const float D      = ggx_D_vk (d, mh);
+        const float DrD    = ggx_D_refl_D_vk (d, woL, mh);
+        const float D_refl = DrD * D;
+        const float G1     = ggx_G1_vk (d, woL);
+        pdf                = D_refl / (4.0f * woL.z);
+        const float out    = ggx_G2_G1_vk (d, wiL, woL) * G1 / DrD;
+        const float F      = dielec_fresnel (cosMO, eta);
+        const float E_ms   = mx_emiss_vk (fp, d.roughness, woL.z);
+        const float msf    = E_ms / bmaxf (0.01f, 1.0f - E_ms);
+        // Turquin eq. 16, then the dielectric tint (get_tint(wi.z) = refl_tint
+        // for a reflected direction).
+        const float lobe = F * (1.0f + F * msf) * out;
+        weight           = mul (p.refl_tint, lobe);
+        return;
+    }
+    // The transmissive lobe renormalises the *combined* hemispherical energy.
+    const float fidx = dielec_table_index (eta);
+    const float E_ms = mx_emiss_diel_vk (fp, p.backside ? 2 : 1, d.roughness,
+                                         fidx, woL.z);
+    const float comp = 1.0f / bmaxf (0.01f, 1.0f - E_ms);
+    if (wiL.z > 0.0f) {
+        if (!dorefl)
+            return;
+        const Vec3 mh      = normalize (add (woL, wiL));
+        const float cosMO  = dot (mh, woL);
+        if (!(cosMO > 0.0f))
+            return;
+        const float D      = ggx_D_vk (d, mh);
+        const float DrD    = ggx_D_refl_D_vk (d, woL, mh);
+        const float D_refl = DrD * D;
+        const float G1     = ggx_G1_vk (d, woL);
+        const float F      = dielec_fresnel (cosMO, eta);
+        const float P      = F;  // reflection_probability: the tint-free Fresnel
+        if (!(P > 0.0f))
+            return;
+        pdf = D_refl / (4.0f * woL.z) * P;
+        // `out = F * (G2_G1 * G1 / (D_refl_D * P))` -- with `P == F` the
+        // Fresnel the lobe multiplies in and the probability it divides by
+        // cancel.
+        const float out = F * (ggx_G2_G1_vk (d, wiL, woL) * G1 / (DrD * P));
+        weight          = mul (p.refl_tint, out * comp);
+    } else if (wiL.z < 0.0f) {
+        if (!dorefr)
+            return;
+        // Flip the half-vector to the side the *incident* direction faces.
+        Vec3 Ht = normalize (add (mul (wiL, eta), woL));
+        if (eta > 1.0f)
+            Ht = mul (Ht, -1.0f);
+        const float cosHO = dot (Ht, woL);
+        const float cosHI = dot (Ht, wiL);
+        if (!(cosHO > 0.0f) || cosHI >= 0.0f)
+            return;
+        const float F  = dielec_fresnel (cosHO, eta);
+        const float Ft = 1.0f - F;
+        const float Pt = 1.0f - F;
+        if (!(Ht.z > 0.0f) || !(Pt > 0.0f))
+            return;
+        const float D  = ggx_D_vk (d, Ht);
+        const float G1 = ggx_G1_vk (d, woL);
+        const float de = cosHI * eta + cosHO;
+        const float J  = (-cosHI * cosHO * (eta * eta)) / (woL.z * de * de);
+        const float DrD    = ggx_D_refl_D_vk (d, woL, Ht);
+        const float D_refl = DrD * D;
+        const float out    = Ft
+                          * (ggx_G2_G1_vk (d, mk (wiL.x, wiL.y, -wiL.z), woL)
+                             * G1 / (DrD * Pt));
+        pdf    = D_refl * J * Pt;
+        weight = mul (p.refr_tint, out * comp);
+    }
 }
 
-/// `sample_turquin_microms_reflection` for a dielectric Fresnel.
+/// `DielectricLobe::sample_impl` for both flavours: `DielectricBSDF::sample`
+/// draws a bounded-VNDF micro normal, then chooses between the reflection and
+/// the refraction half with `randw < P` (bsdf_dielectric_impl.h:191-218).
 inline void mx_dielectric_sample_vk (VK_GLOBAL const FrameParams* fp,
                                      const ClosureEntryVK& p, const Vec3& wo,
-                                     float rx, float ry, Vec3& wi,
+                                     float rx, float ry, float rz, Vec3& wi,
                                      Vec3& weight, float& pdf,
                                      float& lobe_rough, float path_rough)
 {
@@ -2073,14 +2176,50 @@ inline void mx_dielectric_sample_vk (VK_GLOBAL const FrameParams* fp,
     if (!(woL.z > 0.0f))
         return;
     const GgxVK d = ggx_make (p.xalpha, p.yalpha, path_rough);
-    lobe_rough    = d.ax > d.ay ? d.ax : d.ay;
-    const Vec3 m  = ggx_sample_for_refl_vk (d, woL, rx, ry);
-    if (!(dot (m, woL) > 0.0f))
+    // `DielectricLobe::sample_impl` reports `Base::roughness()`, which the
+    // constructor set to the *regularised scalar* roughness -- not the squared
+    // alpha `GGXDist::roughness()` hands back for the plain microfacet lobe.
+    lobe_rough    = d.roughness;
+    const float eta   = dielec_eta (p.eta, p.backside);
+    const int dorefl = (p.refl_tint.x > 0.0f || p.refl_tint.y > 0.0f
+                        || p.refl_tint.z > 0.0f)
+                           ? 1
+                           : 0;
+    const int dorefr = (p.refr_tint.x > 0.0f || p.refr_tint.y > 0.0f
+                        || p.refr_tint.z > 0.0f)
+                           ? 1
+                           : 0;
+    if (!dorefl && !dorefr)
         return;
-    const Vec3 wiL = sub (mul (m, 2.0f * dot (m, woL)), woL);
-    if (!(wiL.z > 0.0f))
+    const Vec3 m      = ggx_sample_for_refl_vk (d, woL, rx, ry);
+    const float cosMO = dot (m, woL);
+    if (!(cosMO > 0.0f))
         return;
-    wi = add (add (mul (X, wiL.x), mul (Y, wiL.y)), mul (N, wiL.z));
+    Vec3 dirL;
+    int did_refl = 1;
+    if (!dorefr) {
+        dirL = sub (mul (m, 2.0f * cosMO), woL);
+    } else {
+        const float P = dielec_fresnel (cosMO, eta);
+        did_refl      = rz < P;
+        if (did_refl) {
+            dirL = sub (mul (m, 2.0f * cosMO), woL);
+        } else {
+            // `BSDL::refract` (tools.h:301-335) with `wo.z > 0` and `m.z > 0`,
+            // i.e. the "outside, going in" case: `neta = 1/eta`, and past
+            // total internal reflection the helper returns a zero vector,
+            // which the direction test below rejects.
+            const float neta = 1.0f / eta;
+            const float arg  = 1.0f - (neta * neta * (1.0f - cosMO * cosMO));
+            if (!(arg >= 0.0f))
+                return;
+            const float nK = neta * cosMO - __builtin_sqrtf (arg);
+            dirL = normalize (add (mul (woL, -neta), mul (m, nK)));
+        }
+    }
+    if ((did_refl && !(dirL.z > 0.0f)) || (!did_refl && dirL.z >= 0.0f))
+        return;
+    wi = add (add (mul (X, dirL.x), mul (Y, dirL.y)), mul (N, dirL.z));
     mx_dielectric_eval_vk (fp, p, wo, wi, weight, pdf, path_rough);
 }
 
@@ -2280,11 +2419,12 @@ static const long long kOffPoolClosure = 320;
 /// to `vkCreateComputePipelines`.
 inline __attribute__((always_inline)) void
 fill_closure_entry (ClosureEntryVK& e, int id, long long off, const Vec3& w,
-                    VK_GLOBAL const unsigned char* node)
+                    VK_GLOBAL const unsigned char* node, int backside)
 {
     e.id  = id;
     e.off = off;
     e.w   = w;
+    e.backside = backside;
     e.N   = mk (0.0f, 0.0f, 0.0f);
     e.U   = mk (0.0f, 0.0f, 0.0f);
     e.eta = 0.0f;
@@ -2434,12 +2574,12 @@ inline Vec3 layer_alpha_vk (VK_GLOBAL ShaderGlobals* sg,
                     const Vec3 N = visible_normal_vk (wo, load_vec ((GlobalCVec3)(node + 24)));
                     const float opa = 1.0f
                                     - dielec_lobe_E_ms (fp, N,
-                                                        load_vec ((GlobalCVec3)(node + 24)),
                                                         wo,
                                                         *(VK_GLOBAL const float*)(node + 72),
                                                         *(VK_GLOBAL const float*)(node + 76),
                                                         *(VK_GLOBAL const float*)(node + 80),
-                                                        path_rough);
+                                                        path_rough,
+                                                        sg->backfacing);
                     a = mul (load_vec ((GlobalCVec3)(node + 4)), opa);
                 }
             }
@@ -2494,6 +2634,10 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
     long long cur = root;
     Vec3 branch   = mk (1.0f, 1.0f, 1.0f);
     int n         = 0;
+    // The CPU resolves a dielectric's eta and energy table from
+    // `sg.backfacing` (bsdf_dielectric_impl.h:257, :266-276), which the hit
+    // stage already stored in the shader globals.
+    const int backside = sg->backfacing;
 
     for (;;) {
         if (cur >= 0) {
@@ -2547,10 +2691,23 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
                 continue;
             }
             const Vec3 bw = mulv (branch, load_vec ((GlobalCVec3)(node + 4)));
+            if (id == MX_MEDIUM_VDF_ID_VK) {
+                // A medium is not a BSDF: testrender's `process_bsdf_closure`
+                // skips it (shading.cpp:1483-1660 has no case for it) and only
+                // `process_medium_closure` reads it.  Keeping it as a component
+                // would hand the mixture a fake lobe with albedo 1 and no eval
+                // -- a slot that steers the pick probabilities and the MIS
+                // weights of the lobes the material really built.  The medium
+                // itself is a vacuum in every scene here (`albedo` and
+                // `transmission_color` both black, shading.cpp:1354-1362), so
+                // dropping it is also what the CPU's radiance does.
+                cur = -1;
+                continue;
+            }
             if (n == 0) {
-                fill_closure_entry (first, id, cur, bw, node);
+                fill_closure_entry (first, id, cur, bw, node, backside);
             } else {
-                fill_closure_entry (second, id, cur, bw, node);
+                fill_closure_entry (second, id, cur, bw, node, backside);
             }
             ++n;
             // Both slots are filled: nothing the rest of the tree holds can
@@ -2618,20 +2775,22 @@ inline Vec3 closure_entry_albedo (VK_GLOBAL const FrameParams* fp,
     }
     if constexpr (CS & CS_MXD) {
         if (e.id == MX_DIELECTRIC_ID_VK) {
-            // `DielectricLobe::albedo_impl()` (bsdf_dielectric_decl.h:104-108):
-            // refl_tint * (1 - E_ms), the one supported family whose albedo is
-            // *not* its branch weight -- it is what the CPU's get_albedo hands
-            // prepare() and the roulette, so it has to match here too.
-            if (!(e.refr_tint.x > 0.0f) && !(e.refr_tint.y > 0.0f)
-                && !(e.refr_tint.z > 0.0f)) {
-                const Vec3 N     = visible_normal_vk (wo, e.N);
-                const float E    = dielec_lobe_E_ms (fp, N, e.N, wo, e.xalpha,
-                                                    e.yalpha, e.eta, path_rough);
-                const float k    = 1.0f - E;
-                return mk (e.w.x * e.refl_tint.x * k,
-                           e.w.y * e.refl_tint.y * k,
-                           e.w.z * e.refl_tint.z * k);
-            }
+            // `DielectricLobe::albedo_impl()` (bsdf_dielectric_decl.h:155-158):
+            // a transmissive lobe is `Power::UNIT()` (its two halves together
+            // pass everything through), a reflection-only one
+            // `refl_tint * (1 - E_ms)`.  Either way this is the one family
+            // whose albedo is *not* its branch weight -- it is what the CPU's
+            // get_albedo hands prepare() and the roulette, so it has to match.
+            if (e.refr_tint.x > 0.0f || e.refr_tint.y > 0.0f
+                || e.refr_tint.z > 0.0f)
+                return mk (e.w.x, e.w.y, e.w.z);
+            const Vec3 N  = visible_normal_vk (wo, e.N);
+            const float E = dielec_lobe_E_ms (fp, N, wo, e.xalpha, e.yalpha,
+                                              e.eta, path_rough, e.backside);
+            const float k = 1.0f - E;
+            return mk (e.w.x * e.refl_tint.x * k,
+                       e.w.y * e.refl_tint.y * k,
+                       e.w.z * e.refl_tint.z * k);
         }
     }
     return e.w;
@@ -2722,9 +2881,13 @@ inline Vec3 component_eval (VK_GLOBAL const FrameParams* fp,
         }
     }
     if constexpr (CS & CS_MXD) {
-        if (e.id == MX_DIELECTRIC_ID_VK
-            && !(e.refr_tint.x > 0.0f) && !(e.refr_tint.y > 0.0f)
-            && !(e.refr_tint.z > 0.0f)) {
+        if (e.id == MX_DIELECTRIC_ID_VK) {
+            // Both flavours: `mx_dielectric_eval_vk` answers for the
+            // reflection half (`wi.z > 0`) and for the transmitted one, which
+            // is what light sampling needs to reach the environment *through*
+            // the glass.  The old `refr_tint` guard here dropped every NEE
+            // contribution of a transmissive dielectric, i.e. all the sun
+            // reflections and the transmitted light sampling.
             Vec3 lw;
             float lp = 0.0f;
             mx_dielectric_eval_vk (fp, e, wov, wi, lw, lp, path_rough);
@@ -3929,15 +4092,12 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                         }
                     }
                     if constexpr (HAS_MXD) {
-                        // Reflection-only dielectric components (no transmission
-                        // tint) are sampled and evaluated like the conductor,
-                        // just with a scalar Fresnel.  A transmissive one
-                        // (`Ct != 0`) keeps the old stand-in: `all_delta` stays
-                        // cleared because it is not a delta lobe either way.
+                        // A dielectric component is neither delta nor Lambert:
+                        // it is the GGX mixture (or, without a transmission
+                        // tint, the Turquin reflection) handled by
+                        // `mx_dielectric_sample_vk` / `component_eval`.
                         if (e.id == MX_DIELECTRIC_ID_VK) {
-                            if (!(e.refr_tint.x > 0.0f) && !(e.refr_tint.y > 0.0f)
-                                && !(e.refr_tint.z > 0.0f))
-                                has_mxd = 1;
+                            has_mxd   = 1;
                             all_delta = 0;
                         }
                     }
@@ -4298,12 +4458,13 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                         lobe_rough = e.xalpha > e.yalpha ? e.xalpha : e.yalpha;
                     } else if constexpr (HAS_MXD) {
                         // The dielectric lobe samples like the conductor: draw a
-                        // micro normal from the bounded VNDF, reflect, then take
-                        // the full eval there (sample_turquin_microms_reflection).
+                        // micro normal from the bounded VNDF, then either
+                        // reflect or refract off it (`DielectricBSDF::sample`).
                         if (e.id == MX_DIELECTRIC_ID_VK) {
                             Vec3 dw;
-                            mx_dielectric_sample_vk(p, e, wov, u1, s3.y, wi, dw,
-                                                    spdf, lobe_rough, r.rough);
+                            mx_dielectric_sample_vk(p, e, wov, u1, s3.y, s3.z,
+                                                    wi, dw, spdf, lobe_rough,
+                                                    r.rough);
                             sw = dw;
                         } else if constexpr (HAS_DIFF) {
                             if (e.id == DIFFUSE_ID_VK) {

@@ -2441,6 +2441,15 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     std::memcpy(fp.mx_dielec_energy,
                 bsdl::mtx::DielectricReflFront::get_energy().data,
                 sizeof(fp.mx_dielec_energy));
+    // The two tables the *transmissive* dielectric lobe renormalises with: its
+    // energy is tabulated over the reflection and refraction halves together,
+    // separately per side of the surface (bsdf_dielectric_impl.h:266-276).
+    std::memcpy(fp.mx_dielec_bothfront,
+                bsdl::mtx::DielectricBothFront::get_energy().data,
+                sizeof(fp.mx_dielec_bothfront));
+    std::memcpy(fp.mx_dielec_bothback,
+                bsdl::mtx::DielectricBothBack::get_energy().data,
+                sizeof(fp.mx_dielec_bothback));
     fp.lightprim_offset  = (long long)lp_off;
     fp.num_lightprims    = (int)lp_count;
     fp.area_offset       = (long long)area_off;
