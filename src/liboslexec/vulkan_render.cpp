@@ -1170,6 +1170,9 @@ struct ClosureEntryVK {
                            ///< means the lobe also refracts
     int backside;   ///< hit was backfacing (sg->backfacing): the dielectric's
                     ///< eta and energy table are picked by it
+    Vec3 albedo_tint;  ///< sheen / oren_nayar_diffuse_bsdf: its `albedo`
+    int mode;          ///< sheen: 0 Conty-Kulla, 1 Zeltner;
+                       ///< oren_nayar_diffuse_bsdf: energy_compensation
     long long off;  ///< arena offset of the node, for parameters read on demand
 };
 
@@ -1575,6 +1578,195 @@ inline void on_sample_vk (const ClosureEntryVK& p, const Vec3& wo, float rx,
     on_eval_vk (p, wo, wi, weight, pdf);
 }
 
+/// BSDL's uniform-hemisphere mapper (tools.h:281-299): the same Clarberg
+/// quadrant map as the cosine one, then the uniform-hemisphere z.  Sheen samples
+/// its lobe with it (`SheenMicrofacet::sample`, bsdf_sheen_impl.h:172-179).
+inline Vec3 uniform_hemisphere_local_vk (float randu, float randv)
+{
+    const float a = 2.0f * randu - 1.0f, qa = __builtin_fabsf (a);
+    const float b = 2.0f * randv - 1.0f, qb = __builtin_fabsf (b);
+    const float rad = qa > qb ? qa : qb;
+    const float phi = qa > qb ? (qb / qa)
+                              : ((qa == qb) ? 1.0f : 2.0f - qa / qb);
+    const float x = __builtin_copysignf (rad * fast_cos_quadrant_vk (phi), a);
+    const float y = __builtin_copysignf (rad * fast_sin_quadrant_vk (phi), b);
+    const float cos_theta = 1.0f - rad * rad;
+    const float sin_theta = __builtin_sqrtf (2.0f - rad * rad);
+    return mk (sin_theta * x, sin_theta * y, cos_theta);
+}
+
+// ---------------------------------------------------------------------------
+// MaterialX sheen (`sheen_bsdf`), device side
+// ---------------------------------------------------------------------------
+//
+// testrender turns this closure into BSDL's `mtx::SheenLobe`
+// (bsdf_sheen_impl.h:19-84): the Conty-Kulla production sheen microfacet.  Its
+// distribution, its shadowing term and even its albedo fit are analytic
+// (bsdf_sheen_impl.h:90-202), so nothing has to be tabulated; only the Zeltner
+// variant (mode 1) reads LTC/energy tables, and no scene asks for it -- the
+// shader's `sheen_bsdf(N, albedo, roughness)` leaves `mode` at 0.
+//
+// The lobe is defined in the *visible normal* frame, and the CPU reports
+// `Base::roughness()` -- the regularised roughness -- as its path roughness.
+
+/// `SheenLobe::SheenLobe`'s `sheen_alpha` (bsdf_sheen_impl.h:33-36): the
+/// regularised roughness with the distribution's own floor.
+inline float
+sheen_alpha_vk (const ClosureEntryVK& p, float path_rough)
+{
+    float r = p.xalpha;
+    if (r < 0.0f)
+        r = 0.0f;
+    if (r > 1.0f)
+        r = 1.0f;
+    // BsdfGlobals::regularize_roughness (bsdf_impl.h:143).
+    r = 1.0f - (1.0f - r) * (1.0f - path_rough);
+    // ContyKullaDist<false>::MIN_ROUGHNESS.
+    return r > 0.06f ? r : 0.06f;
+}
+
+/// `ContyKullaSheenMTX::albedo` (bsdf_sheen_impl.h:189-202): MaterialX's rational
+/// fit for the directional albedo of the sheen lobe.  This is the value that
+/// drives `layer`'s opacity when sheen is a layer's top (shading.cpp:1262-1268)
+/// and the `1 - Emiss` energy compensation of the lobe itself.
+inline float
+sheen_albedo_fit_vk (float cosNO, float a)
+{
+    float rx = 13.67300f - 68.78018f * cosNO + 799.08825f * a
+               - 905.00061f * cosNO * a + 60.28956f * cosNO * cosNO
+               + 1086.96473f * a * a;
+    float ry = 1.0f + 61.57746f * cosNO + 442.78211f * a
+               + 2597.49308f * cosNO * a + 121.81241f * cosNO * cosNO
+               + 3045.55075f * a * a;
+    float r = ry > 0.0f ? rx / ry : 0.0f;
+    if (r < 0.0f)
+        r = 0.0f;
+    if (r > 1.0f)
+        r = 1.0f;
+    return r;
+}
+
+/// `SheenLobe::eval_impl` (bsdf_sheen_impl.h:51-67) with the Conty-Kulla
+/// distribution underneath: `SheenMicrofacet::eval` (bsdf_sheen_impl.h:153-170)
+/// with `ContyKullaDist<false>` (D at :90-99, the Dassault-Systemes G2 at :146-151).
+inline void
+sheen_eval_vk (const ClosureEntryVK& p, const Vec3& wo, const Vec3& wi,
+               float path_rough, Vec3& weight, float& pdf)
+{
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    Vec3 N = visible_normal_vk (wo, p.N);
+    Vec3 u, v;
+    pixar_frame (N, u, v);
+    const float woZ = dot (N, wo);
+    const float woX = dot (u, wo), woY = dot (v, wo);
+    const float wiZ = dot (N, wi);
+    const float wiX = dot (u, wi), wiY = dot (v, wi);
+    // `is_reflection = cosNI > 0 && cosNO >= 0` and `do_self` also needs a
+    // front-facing hit.
+    if (!(wiZ > 0.0f) || !(woZ >= 0.0f) || p.backside)
+        return;
+    const float a = sheen_alpha_vk (p, path_rough);
+    // H = normalize(wo + wi) in the lobe frame.
+    Vec3 h         = mk (woX + wiX, woY + wiY, woZ + wiZ);
+    float hlen     = __builtin_sqrtf (dot (h, h));
+    if (!(hlen > 0.0f))
+        return;
+    h              = mul (h, 1.0f / hlen);
+    float cosTheta = h.z > 0.0f ? h.z : 0.0f;
+    if (cosTheta > 1.0f)
+        cosTheta = 1.0f;
+    const float sinTheta = __builtin_sqrtf (1.0f - cosTheta * cosTheta);
+    // ContyKullaDist::D, Eq. (2): (2 + 1/r) * sin(theta)^(1/r) / (2*pi).
+    const float D = __builtin_powf (sinTheta, 1.0f / a) * (2.0f + 1.0f / a)
+                    * 0.5f * 0.31830988618f;
+    if (!(D >= 1e-6f))  // `SheenMicrofacet::eval` bails below that
+        return;
+    // ContyKullaDist<false>::G2: the Dassault-Systemes visibility term.
+    const float cosNI = wiZ < 1.0f ? wiZ : 1.0f;
+    const float cosNO = woZ < 1.0f ? woZ : 1.0f;
+    const float denom = cosNI + cosNO - cosNI * cosNO;
+    if (!(denom > 0.0f))
+        return;
+    const float G2 = (cosNI * cosNO) / denom;
+    // Eq. (1) with F = 1, then the lobe's own albedo tint.
+    const float w = D * G2 * 0.5f * 3.14159265358979f / cosNO;
+    weight        = mul (p.albedo_tint, w);
+    pdf           = 0.5f * 0.31830988618f;
+}
+
+/// `SheenLobe::sample_impl`: a uniform-hemisphere draw about the visible normal,
+/// then the full BRDF at that direction (the lobe's pdf *is* the uniform one,
+/// `SheenMicrofacet::eval`).
+inline void
+sheen_sample_vk (const ClosureEntryVK& p, const Vec3& wo, float rx, float ry,
+                 float path_rough, Vec3& wi, Vec3& weight, float& pdf)
+{
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    if (p.backside)
+        return;
+    Vec3 N = visible_normal_vk (wo, p.N);
+    Vec3 u, v;
+    pixar_frame (N, u, v);
+    Vec3 l = uniform_hemisphere_local_vk (rx, ry);
+    wi     = add (add (mul (u, l.x), mul (v, l.y)), mul (N, l.z));
+    sheen_eval_vk (p, wo, wi, path_rough, weight, pdf);
+}
+
+// ---------------------------------------------------------------------------
+// MaterialX Oren-Nayar diffuse (`oren_nayar_diffuse_bsdf`), device side
+// ---------------------------------------------------------------------------
+//
+// `mtx::OrenNayarDiffuseLobe` (bsdf_oren_nayar_diffuse_impl.h): the Fujii
+// "tiny improvement" QON form, cosine sampled, and it reports roughness 1.0
+// (`Base(lobe, N, 1.0f, ...)`), i.e. it is a diffuse-family lobe for
+// `regularize_roughness`.  With `energy_compensation` off -- which is what the
+// closure defaults to and what every scene here asks for -- the eval is the
+// three-term form at :56-69; the compensated variant (:70-96) is not modelled.
+
+inline void
+mx_on_eval_vk (const ClosureEntryVK& p, const Vec3& wo, const Vec3& wi,
+               Vec3& weight, float& pdf)
+{
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    Vec3 N = visible_normal_vk (wo, p.N);
+    float cosNI = dot (N, wi);
+    float cosNO = dot (N, wo);
+    cosNI       = cosNI < 0.0f ? 0.0f : (cosNI > 1.0f ? 1.0f : cosNI);
+    cosNO       = cosNO < 0.0f ? 0.0f : (cosNO > 1.0f ? 1.0f : cosNO);
+    if (!(cosNI > 0.0f) || !(cosNO > 0.0f))
+        return;
+    float cosIO = dot (wo, wi);
+    cosIO       = cosIO < -1.0f ? -1.0f : (cosIO > 1.0f ? 1.0f : cosIO);
+    const float s   = cosIO - cosNI * cosNO;
+    pdf             = cosNI * 0.31830988618f;
+    float rough     = p.xalpha;
+    rough           = rough < 0.0f ? 0.0f : (rough > 1.0f ? 1.0f : rough);
+    const float s2  = rough * rough;
+    const float A   = 1.0f - 0.5f * s2 / (s2 + 0.33f);
+    const float B   = 0.45f * s2 / (s2 + 0.09f);
+    float stinv     = 0.0f;
+    if (s > 0.0f)
+        stinv = s / (cosNI > cosNO ? cosNI : cosNO);
+    weight = mul (p.albedo_tint, A + B * stinv);
+}
+
+inline void
+mx_on_sample_vk (const ClosureEntryVK& p, const Vec3& wo, float rx, float ry,
+                 Vec3& wi, Vec3& weight, float& pdf)
+{
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    Vec3 N = visible_normal_vk (wo, p.N);
+    Vec3 u, v;
+    pixar_frame (N, u, v);
+    Vec3 l = cos_hemisphere_local_vk (rx, ry);
+    wi     = add (add (mul (u, l.x), mul (v, l.y)), mul (N, l.z));
+    mx_on_eval_vk (p, wo, wi, weight, pdf);
+}
+
 // ---------------------------------------------------------------------------
 // MaterialX conductor (`conductor_bsdf`), device side
 // ---------------------------------------------------------------------------
@@ -1618,6 +1810,20 @@ static const int MX_MEDIUM_VDF_ID_VK = 26;
 /// (`priority = 0`, shading.cpp:1335), so it enters every medium stack it
 /// crosses.
 static const int MX_ANISOTROPIC_VDF_ID_VK = 25;
+
+/// `oren_nayar_diffuse_bsdf` (shading.h:44, MX_OREN_NAYAR_DIFFUSE_ID): BSDL's
+/// `mtx::OrenNayarDiffuseLobe`, i.e. the Fujii "tiny improvement" form of the
+/// Oren-Nayar BRDF (`bsdf_oren_nayar_diffuse_impl.h:56-69`), cosine sampled.
+/// It is anisotropic in *direction* like `oren_nayar(N, sigma)` above, so it
+/// cannot ride on the accumulated albedo either.
+static const int MX_OREN_NAYAR_DIFFUSE_ID_VK = 15;
+
+/// `sheen_bsdf` (shading.h:46, MX_SHEEN_ID): BSDL's `mtx::SheenLobe`, the
+/// Conty-Kulla production sheen BRDF (`bsdf_sheen_impl.h:90-202`).  Default mode
+/// is Conty-Kulla (alpha 0), whose distribution, shadowing term and albedo fit
+/// are all analytic -- the Zeltner variant (mode 1) needs the 32x32 LTC table
+/// and is not modelled, so its mode falls back to the same lobe.
+static const int MX_SHEEN_ID_VK = 23;
 
 /// `GGXDist` (microfacet_tools_decl.h:13-47): the anisotropic GGX slope
 /// distribution, built from MaterialX's raw x/y roughness the way
@@ -2443,6 +2649,8 @@ fill_closure_entry (ClosureEntryVK& e, int id, long long off, const Vec3& w,
     e.ext      = mk (0.0f, 0.0f, 0.0f);
     e.refl_tint = mk (0.0f, 0.0f, 0.0f);
     e.refr_tint = mk (0.0f, 0.0f, 0.0f);
+    e.albedo_tint = mk (0.0f, 0.0f, 0.0f);
+    e.mode     = 0;
     if (id == FRESNEL_REFLECTION_ID_VK || id == REFRACTION_ID_VK) {
         // ReflectionParams / RefractionParams { Vec3 N; float eta }
         e.N   = load_vec ((GlobalCVec3)(node + 16));
@@ -2458,7 +2666,11 @@ fill_closure_entry (ClosureEntryVK& e, int id, long long off, const Vec3& w,
         e.eta     = *(VK_GLOBAL const float*)(node + 56);
         e.refract = *(VK_GLOBAL const int*)(node + 60);
     } else if (id == REFLECTION_ID_VK) {
-        e.N = load_vec ((GlobalCVec3)(node + 16));
+        // ReflectionParams { Vec3 N; float eta } -- the plain mirror has no
+        // Fresnel term of its own, but the layout is shared, and its albedo
+        // hook reads the same field (shading.cpp:1083-1089).
+        e.N   = load_vec ((GlobalCVec3)(node + 16));
+        e.eta = *(VK_GLOBAL const float*)(node + 28);
     } else if (id == PHONG_ID_VK) {
         // PhongParams { Vec3 N; float exponent } (testrender/shading.h:74).
         e.N        = load_vec ((GlobalCVec3)(node + 16));
@@ -2496,6 +2708,22 @@ fill_closure_entry (ClosureEntryVK& e, int id, long long off, const Vec3& w,
         e.xalpha    = *(VK_GLOBAL const float*)(node + 72);
         e.yalpha    = *(VK_GLOBAL const float*)(node + 76);
         e.eta       = *(VK_GLOBAL const float*)(node + 80);
+    } else if (id == MX_SHEEN_ID_VK) {
+        // mtx::SheenLobe::Data, which derives from LayeredData (a `const void*
+        // closure`, bsdf_decl.h:30), so N starts at +24 like the dielectric's:
+        // N (24), albedo (36), roughness (48), mode (52), label (56).
+        e.N           = load_vec ((GlobalCVec3)(node + 24));
+        e.albedo_tint = load_vec ((GlobalCVec3)(node + 36));
+        e.xalpha      = *(VK_GLOBAL const float*)(node + 48);
+        e.mode        = *(VK_GLOBAL const int*)(node + 52);
+    } else if (id == MX_OREN_NAYAR_DIFFUSE_ID_VK) {
+        // mtx::OrenNayarDiffuseLobe::Data is *not* a LayeredData
+        // (bsdf_oren_nayar_diffuse_decl.h:18-25): N (16), albedo (28),
+        // roughness (40), energy_compensation (44), label (48).
+        e.N           = load_vec ((GlobalCVec3)(node + 16));
+        e.albedo_tint = load_vec ((GlobalCVec3)(node + 28));
+        e.xalpha      = *(VK_GLOBAL const float*)(node + 40);
+        e.mode        = *(VK_GLOBAL const int*)(node + 44);
     }
 }
 
@@ -2504,11 +2732,12 @@ fill_closure_entry (ClosureEntryVK& e, int id, long long off, const Vec3& w,
 /// surface the top reflects or absorbs before it can arrive at the base.
 ///
 /// `evaluate_layer_opacity` (testrender/shading.cpp:1195-1284) sums
-/// `branch_weight * w * (1 - filter_o)` over every leaf.  Only the dielectric
-/// has a `filter_o` this kernel can reproduce -- `E_ms * absorption`
-/// (bsdf_dielectric_decl.h:149-153), zero once `Ct` makes the lobe
-/// transmissive; every other family is treated as opaque, which is what the
-/// CPU's own `default:` case does.
+/// `branch_weight * w * (1 - filter_o)` over every leaf.  Two families have a
+/// `filter_o` this kernel can reproduce: the dielectric (`E_ms * absorption`,
+/// bsdf_dielectric_decl.h:149-153, zero once `Ct` makes the lobe transmissive)
+/// and the sheen lobe (its `Emiss`, bsdf_sheen_impl.h:38-47).  Every other
+/// family is treated as opaque, which is what the CPU's own `default:` case
+/// does.
 inline Vec3 layer_alpha_vk (VK_GLOBAL ShaderGlobals* sg,
                             VK_GLOBAL const FrameParams* fp, long long root,
                             const Vec3& wo, float path_rough)
@@ -2588,6 +2817,57 @@ inline Vec3 layer_alpha_vk (VK_GLOBAL ShaderGlobals* sg,
                                                         sg->backfacing);
                     a = mul (load_vec ((GlobalCVec3)(node + 4)), opa);
                 }
+            } else if (id == MX_SHEEN_ID_VK) {
+                // shading.cpp:1262-1268: `branch_weight *= w * (1 - filter_o)`,
+                // and a sheen lobe's `filter_o` is its `Emiss`, i.e.
+                // `1 - min(albedo(cosNO) * tint.max(), 1)`
+                // (bsdf_sheen_impl.h:38-47).  The opacity it contributes is
+                // therefore `w * min(albedo_fit * tint.max(), 1)` -- without
+                // this branch a sheen top counted as fully opaque, which
+                // deleted the whole base of the layer.
+                if (sg->backfacing) {
+                    a = mk (0.0f, 0.0f, 0.0f);  // `if (is_backfacing) Emiss = 1`
+                } else {
+                    const Vec3 tint = load_vec ((GlobalCVec3)(node + 36));
+                    float mx        = tint.x;
+                    if (tint.y > mx)
+                        mx = tint.y;
+                    if (tint.z > mx)
+                        mx = tint.z;
+                    // `Base(...)`'s roughness, i.e. sheen_alpha_vk's
+                    // clamp + regularize + ContyKullaDist's floor.
+                    float r = *(VK_GLOBAL const float*)(node + 48);
+                    r       = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+                    r       = 1.0f - (1.0f - r) * (1.0f - path_rough);
+                    if (!(r > 0.06f))
+                        r = 0.06f;
+                    const Vec3 N = visible_normal_vk (
+                        wo, load_vec ((GlobalCVec3)(node + 24)));
+                    float cosNO = dot (N, wo);
+                    cosNO = cosNO < 0.0f ? 0.0f : (cosNO > 1.0f ? 1.0f : cosNO);
+                    float k = sheen_albedo_fit_vk (cosNO, r) * mx;
+                    if (k > 1.0f)
+                        k = 1.0f;
+                    a = mul (load_vec ((GlobalCVec3)(node + 4)), k);
+                }
+            } else if (id == REFLECTION_ID_VK
+                       || id == FRESNEL_REFLECTION_ID_VK) {
+                // shading.cpp:1234-1240: `branch_weight *= w * get_albedo(wo)`,
+                // and `Reflection::get_albedo` is the Fresnel term at the raw
+                // normal -- or 1 when the lobe faces away
+                // (shading.cpp:1083-1089).  Leaving this at "opaque" made a
+                // `layer(color*rgb*reflection(...), base)` wipe its base out,
+                // which is exactly the outer `layer` of `layer.osl`.
+                const Vec3 N = load_vec ((GlobalCVec3)(node + 16));
+                float cosNO = dot (N, wo);
+                if (cosNO > 0.0f) {
+                    const float F
+                        = fresnel_dielectric_vk (cosNO, *(VK_GLOBAL const float*)
+                                                          (node + 28));
+                    a = mul (load_vec ((GlobalCVec3)(node + 4)), F);
+                } else {
+                    a = load_vec ((GlobalCVec3)(node + 4));
+                }
             }
             acc  = add (acc, mulv (branch, a));
             cur  = -1;
@@ -2624,6 +2904,173 @@ inline VK_GLOBAL const int*
 wf_icp(GlobalPtr base, long long off)
 {
     return (VK_GLOBAL const int*)(base + off);
+}
+
+
+// ---------------------------------------------------------------------------
+// Flattened closure components (`kClosureSlots` per pixel, see FrameParams)
+//
+// testrender flattens a material's `Ci` into a `CompositeBSDF`: up to eight
+// weighted lobes, each of which is evaluated, picked by its share of the
+// albedo, sampled and MIS-blended with all the others (shading.h:319-437).
+// The device stores each lobe in a slot of the frame buffer instead of a local
+// array, because a runtime index into private memory is the
+// `CapabilityVariablePointers` access chain Intel's compiler aborts on.
+//
+// A slot is one `ClosureEntryVK` plus the mass `CompositeBSDF::prepare` derives
+// from it: `CEF_PICK` is the lobe's entry in `pdfs[]` -- its share of the
+// albedo, divided by the total unless the path is past the roulette depth and
+// the total is below one, exactly the host's rule at shading.h:343.  The cdf,
+// the `1/pdfs[i]` of the sample and the MIS `b` of the eval all read that one
+// number, the way the CPU reads its single `pdfs[]` array.  `CEF_ALB` caches
+// the component's albedo so `prepare` does not have to re-evaluate the energy
+// tables.
+enum {
+    CEF_W    = 0,   ///< 3 floats: the component weight, MUL folds included
+    CEF_N    = 3,   ///< 3 floats: plane normal
+    CEF_ETA  = 6,   ///< reflection / refraction IOR
+    CEF_U    = 7,   ///< 3 floats: microfacet tangent
+    CEF_AX   = 10,  ///< microfacet xalpha / sheen + mx oren-nayar roughness
+    CEF_AY   = 11,  ///< microfacet yalpha
+    CEF_EXP  = 12,  ///< phong exponent
+    CEF_SIG  = 13,  ///< oren_nayar(N, sigma) roughness
+    CEF_IOR  = 14,  ///< 3 floats: conductor IOR
+    CEF_EXT  = 17,  ///< 3 floats: conductor extinction
+    CEF_REFL = 20,  ///< 3 floats: dielectric reflection tint
+    CEF_REFR = 23,  ///< 3 floats: dielectric transmission tint
+    CEF_TINT = 26,  ///< 3 floats: sheen / mx oren-nayar albedo
+    CEF_ALB  = 29,  ///< 3 floats: the component's `get_albedo`
+    CEF_PICK = 32   ///< the lobe's entry in the mixture's `pdfs[]`
+};
+
+enum {
+    CEI_ID       = 0,
+    CEI_REFRACT  = 1,  ///< microfacet refract flag
+    CEI_MODE     = 2,  ///< sheen mode / mx oren-nayar energy_compensation
+    CEI_BACKSIDE = 3,
+    CEI_OFF      = 4   ///< arena offset of the closure node (fits an int)
+};
+
+inline VK_GLOBAL float*
+ce_fp(GlobalPtr base, VK_GLOBAL const FrameParams* p, unsigned pix, int i)
+{
+    return wf_fp(base, p->wf_ce_f)
+           + ((long long)pix * kClosureSlots + i) * kClosureSlotFloats;
+}
+
+inline VK_GLOBAL int*
+ce_ip(GlobalPtr base, VK_GLOBAL const FrameParams* p, unsigned pix, int i)
+{
+    return wf_ip(base, p->wf_ce_i)
+           + ((long long)pix * kClosureSlots + i) * kClosureSlotInts;
+}
+
+inline void
+ce_store(GlobalPtr base, VK_GLOBAL const FrameParams* p, unsigned pix, int i,
+         const ClosureEntryVK& e)
+{
+    VK_GLOBAL float* f = ce_fp(base, p, pix, i);
+    VK_GLOBAL int* n   = ce_ip(base, p, pix, i);
+    f[CEF_W + 0] = e.w.x;
+    f[CEF_W + 1] = e.w.y;
+    f[CEF_W + 2] = e.w.z;
+    f[CEF_N + 0] = e.N.x;
+    f[CEF_N + 1] = e.N.y;
+    f[CEF_N + 2] = e.N.z;
+    f[CEF_ETA]   = e.eta;
+    f[CEF_U + 0] = e.U.x;
+    f[CEF_U + 1] = e.U.y;
+    f[CEF_U + 2] = e.U.z;
+    f[CEF_AX]    = e.xalpha;
+    f[CEF_AY]    = e.yalpha;
+    f[CEF_EXP]   = e.exponent;
+    f[CEF_SIG]   = e.sigma;
+    f[CEF_IOR + 0] = e.ior.x;
+    f[CEF_IOR + 1] = e.ior.y;
+    f[CEF_IOR + 2] = e.ior.z;
+    f[CEF_EXT + 0] = e.ext.x;
+    f[CEF_EXT + 1] = e.ext.y;
+    f[CEF_EXT + 2] = e.ext.z;
+    f[CEF_REFL + 0] = e.refl_tint.x;
+    f[CEF_REFL + 1] = e.refl_tint.y;
+    f[CEF_REFL + 2] = e.refl_tint.z;
+    f[CEF_REFR + 0] = e.refr_tint.x;
+    f[CEF_REFR + 1] = e.refr_tint.y;
+    f[CEF_REFR + 2] = e.refr_tint.z;
+    f[CEF_TINT + 0] = e.albedo_tint.x;
+    f[CEF_TINT + 1] = e.albedo_tint.y;
+    f[CEF_TINT + 2] = e.albedo_tint.z;
+    f[CEF_ALB + 0] = 0.0f;
+    f[CEF_ALB + 1] = 0.0f;
+    f[CEF_ALB + 2] = 0.0f;
+    f[CEF_PICK]    = 0.0f;
+    n[CEI_ID]       = e.id;
+    n[CEI_REFRACT]  = e.refract;
+    n[CEI_MODE]     = e.mode;
+    n[CEI_BACKSIDE] = e.backside;
+    n[CEI_OFF]      = (int)e.off;
+}
+
+inline ClosureEntryVK
+ce_load(GlobalPtr base, VK_GLOBAL const FrameParams* p, unsigned pix, int i)
+{
+    VK_GLOBAL float* f = ce_fp(base, p, pix, i);
+    VK_GLOBAL int* n   = ce_ip(base, p, pix, i);
+    ClosureEntryVK e;
+    e.w           = mk(f[CEF_W + 0], f[CEF_W + 1], f[CEF_W + 2]);
+    e.N           = mk(f[CEF_N + 0], f[CEF_N + 1], f[CEF_N + 2]);
+    e.eta         = f[CEF_ETA];
+    e.U           = mk(f[CEF_U + 0], f[CEF_U + 1], f[CEF_U + 2]);
+    e.xalpha      = f[CEF_AX];
+    e.yalpha      = f[CEF_AY];
+    e.exponent    = f[CEF_EXP];
+    e.sigma       = f[CEF_SIG];
+    e.ior         = mk(f[CEF_IOR + 0], f[CEF_IOR + 1], f[CEF_IOR + 2]);
+    e.ext         = mk(f[CEF_EXT + 0], f[CEF_EXT + 1], f[CEF_EXT + 2]);
+    e.refl_tint   = mk(f[CEF_REFL + 0], f[CEF_REFL + 1], f[CEF_REFL + 2]);
+    e.refr_tint   = mk(f[CEF_REFR + 0], f[CEF_REFR + 1], f[CEF_REFR + 2]);
+    e.albedo_tint = mk(f[CEF_TINT + 0], f[CEF_TINT + 1], f[CEF_TINT + 2]);
+    e.id          = n[CEI_ID];
+    e.refract     = n[CEI_REFRACT];
+    e.mode        = n[CEI_MODE];
+    e.backside    = n[CEI_BACKSIDE];
+    e.off         = (long long)n[CEI_OFF];
+    return e;
+}
+
+/// The three albedo floats of slot `i`, as a vector: `prepare` and the roulette
+/// read them instead of re-evaluating the energy tables.
+inline Vec3
+ce_albedo(GlobalPtr base, VK_GLOBAL const FrameParams* p, unsigned pix, int i)
+{
+    VK_GLOBAL float* f = ce_fp(base, p, pix, i);
+    return mk(f[CEF_ALB + 0], f[CEF_ALB + 1], f[CEF_ALB + 2]);
+}
+
+inline void
+ce_set_albedo(GlobalPtr base, VK_GLOBAL const FrameParams* p, unsigned pix,
+              int i, const Vec3& a)
+{
+    VK_GLOBAL float* f = ce_fp(base, p, pix, i);
+    f[CEF_ALB + 0] = a.x;
+    f[CEF_ALB + 1] = a.y;
+    f[CEF_ALB + 2] = a.z;
+}
+
+/// The slot's mass, i.e. the lobe's entry in the mixture's `pdfs[]`.
+inline float
+ce_mass(GlobalPtr base, VK_GLOBAL const FrameParams* p, unsigned pix, int i)
+{
+    VK_GLOBAL float* f = ce_fp(base, p, pix, i);
+    return f[CEF_PICK];
+}
+
+inline void
+ce_set_mass(GlobalPtr base, VK_GLOBAL const FrameParams* p, unsigned pix, int i,
+            float mass)
+{
+    VK_GLOBAL float* f = ce_fp(base, p, pix, i);
+    f[CEF_PICK]        = mass;
 }
 
 
@@ -3177,35 +3624,38 @@ med_data_vk (VK_GLOBAL ShaderGlobals* sg, VK_GLOBAL const FrameParams* fp,
 }
 
 
-/// Flatten `Ci` into at most two components.
+/// Flatten `Ci` into at most `kClosureSlots` components, one frame-buffer slot
+/// each.
 ///
-/// Two is enough for the closures a render-* material produces: matte and Ward
-/// are a single component, and glass is exactly
-/// `reflection(N, eta) + refraction(N, eta)`.  A larger tree is truncated to
-/// the first two, which dims a path rather than corrupting it.
+/// `kClosureSlots` mirrors testrender's `CompositeBSDF::MaxEntries` (8,
+/// shading.h:429).  It matters: `layer` nests, so a layered MaterialX material
+/// flattens into one component per lobe the tree holds -- the
+/// `render-mx-layer` shader alone produces four (sheen, fresnel reflection,
+/// oren_nayar_diffuse_bsdf, diffuse).  Keeping only two (the previous design)
+/// dropped the base layer's weight and every lobe after the second, which is
+/// what made that scene's mixture weights wrong.
 ///
-/// The pending work is two scalars, *not* a local array.  An indexed array of
+/// The pending work is four scalars, *not* a local array.  An indexed array of
 /// `Vec3` leaves the device runtime with a `getelementptr` whose index is
 /// dynamic, and clspv lowers that to `OpPtrAccessChain` on a Function pointer:
 /// plain float-pointer arithmetic in private memory, which is only legal with
 /// `CapabilityVariablePointers`.  That capability in turn makes Intel's
 /// compiler abort inside `vkCreateComputePipelines` (0xC0000005) for any
-/// module that carries it, however small -- verified with a probe that creates
-/// a pipeline for a single 140k-word kernel.  Two slots are enough because the
-/// walk stops the moment it has both components, so it can never need a third
-/// pending node.
+/// module that carries it, however small.  Four pending nodes cover every tree
+/// these scenes build (a `layer` inside a `layer` inside an `ADD`); a tree that
+/// nests deeper has the extra branch dropped, the same truncation the CPU does
+/// once it runs out of `MaxEntries`.
 inline __attribute__((always_inline)) int
 collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
-                         VK_GLOBAL const FrameParams* fp, long long root,
-                         const Vec3& wo, ClosureEntryVK& first,
-                         ClosureEntryVK& second, float path_rough,
-                         int falsesect)
+                         VK_GLOBAL const FrameParams* fp, GlobalPtr base,
+                         unsigned pix, long long root, const Vec3& wo,
+                         float path_rough, int falsesect)
 {
     if (root < 0)
         return 0;
 
-    long long off0 = 0, off1 = 0;
-    Vec3 w0, w1;
+    long long off0 = 0, off1 = 0, off2 = 0, off3 = 0;
+    Vec3 w0, w1, w2, w3;
     int sp        = 0;
     long long cur = root;
     Vec3 branch   = mk (1.0f, 1.0f, 1.0f);
@@ -3220,14 +3670,21 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
             GlobalCPtr node = (GlobalCPtr)sg + kOffPoolClosure + cur;
             const int id    = *(VK_GLOBAL const int*)node;
             if (id == -2) {  // ADD
+                long long boff = *(VK_GLOBAL const long long*)(node + 16);
                 if (sp == 0) {
-                    off0 = *(VK_GLOBAL const long long*)(node + 16);
+                    off0 = boff;
                     w0   = branch;
                 } else if (sp == 1) {
-                    off1 = *(VK_GLOBAL const long long*)(node + 16);
+                    off1 = boff;
                     w1   = branch;
+                } else if (sp == 2) {
+                    off2 = boff;
+                    w2   = branch;
+                } else if (sp == 3) {
+                    off3 = boff;
+                    w3   = branch;
                 }
-                if (sp < 2)
+                if (sp < 4)
                     ++sp;
                 cur = *(VK_GLOBAL const long long*)(node + 8);
                 continue;
@@ -3253,14 +3710,21 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
                 const Vec3 basew = mulv (lw, mk (1.0f - alpha.x,
                                                   1.0f - alpha.y,
                                                   1.0f - alpha.z));
+                long long boff   = *(VK_GLOBAL const long long*)(node + 24);
                 if (sp == 0) {
-                    off0 = *(VK_GLOBAL const long long*)(node + 24);
+                    off0 = boff;
                     w0   = basew;
                 } else if (sp == 1) {
-                    off1 = *(VK_GLOBAL const long long*)(node + 24);
+                    off1 = boff;
                     w1   = basew;
+                } else if (sp == 2) {
+                    off2 = boff;
+                    w2   = basew;
+                } else if (sp == 3) {
+                    off3 = boff;
+                    w3   = basew;
                 }
-                if (sp < 2)
+                if (sp < 4)
                     ++sp;
                 cur    = *(VK_GLOBAL const long long*)(node + 16);
                 branch = lw;
@@ -3290,16 +3754,15 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
             const int leaf = (falsesect && id == MX_DIELECTRIC_ID_VK)
                                  ? TRANSPARENT_ID_VK
                                  : id;
-            if (n == 0) {
-                fill_closure_entry (first, leaf, cur, bw, node, backside);
-            } else {
-                fill_closure_entry (second, leaf, cur, bw, node, backside);
+            if (n < kClosureSlots) {
+                ClosureEntryVK e;
+                fill_closure_entry (e, leaf, cur, bw, node, backside);
+                ce_store (base, fp, pix, n, e);
             }
             ++n;
-            // Both slots are filled: nothing the rest of the tree holds can
-            // change the answer, and not walking it keeps the pending depth at
-            // two.
-            if (n == 2)
+            // Every slot is filled: nothing the rest of the tree holds can
+            // change the answer.
+            if (n >= kClosureSlots)
                 break;
             cur = -1;
         }
@@ -3309,9 +3772,15 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
         if (sp == 0) {
             cur    = off0;
             branch = w0;
-        } else {
+        } else if (sp == 1) {
             cur    = off1;
             branch = w1;
+        } else if (sp == 2) {
+            cur    = off2;
+            branch = w2;
+        } else {
+            cur    = off3;
+            branch = w3;
         }
     }
     return n;
@@ -3377,6 +3846,40 @@ inline Vec3 closure_entry_albedo (VK_GLOBAL const FrameParams* fp,
             return mk (e.w.x * e.refl_tint.x * k,
                        e.w.y * e.refl_tint.y * k,
                        e.w.z * e.refl_tint.z * k);
+        }
+    }
+    if constexpr (CS == CS_ALL) {
+        // Sheen and `oren_nayar_diffuse_bsdf` have no dedicated set bit: the
+        // module builder maps their ids (23 and 15) onto kClosureSetAll, so
+        // only the `_all` kernels carry them.  `CS_ALL` is the union of every
+        // bit, so a kernel owns these two families exactly when its mask *is*
+        // CS_ALL.
+        if (e.id == MX_SHEEN_ID_VK) {
+            // `albedo_impl()` is `tint * (1 - Emiss)` (bsdf_sheen_decl.h:44) with
+            // `Emiss = 1 - min(albedo(cosNO) * tint.max(), 1)`
+            // (bsdf_sheen_impl.h:38-47), so the lobe's albedo is the tint
+            // scaled by that fit.  A direction under the visible hemisphere
+            // leaves `Emiss = 1`: no albedo at all.
+            if (e.backside)
+                return mk (0.0f, 0.0f, 0.0f);
+            const Vec3 N     = visible_normal_vk (wo, e.N);
+            float cosNO      = dot (N, wo);
+            cosNO            = cosNO < 0.0f ? 0.0f : (cosNO > 1.0f ? 1.0f : cosNO);
+            const float a    = sheen_alpha_vk (e, path_rough);
+            float mx         = e.albedo_tint.x;
+            if (e.albedo_tint.y > mx)
+                mx = e.albedo_tint.y;
+            if (e.albedo_tint.z > mx)
+                mx = e.albedo_tint.z;
+            float k = sheen_albedo_fit_vk (cosNO, a) * mx;
+            if (k > 1.0f)
+                k = 1.0f;
+            return mulv (e.w, mul (e.albedo_tint, k));
+        }
+        if (e.id == MX_OREN_NAYAR_DIFFUSE_ID_VK) {
+            // `albedo_impl()` is `diff_albedo` (bsdf_oren_nayar_diffuse_decl.h:45):
+            // the closure's own `albedo` parameter, angle independent.
+            return mulv (e.w, e.albedo_tint);
         }
     }
     return e.w;
@@ -3481,133 +3984,217 @@ inline Vec3 component_eval (VK_GLOBAL const FrameParams* fp,
             return mulv (e.w, lw);
         }
     }
+    if constexpr (CS == CS_ALL) {
+        // See closure_entry_albedo: sheen and `oren_nayar_diffuse_bsdf` live
+        // only in the `_all` kernels.
+        if (e.id == MX_SHEEN_ID_VK) {
+            Vec3 lw;
+            float lp = 0.0f;
+            sheen_eval_vk (e, wov, wi, path_rough, lw, lp);
+            pdf = lp;
+            return mulv (e.w, lw);
+        }
+        if (e.id == MX_OREN_NAYAR_DIFFUSE_ID_VK) {
+            Vec3 lw;
+            float lp = 0.0f;
+            mx_on_eval_vk (e, wov, wi, lw, lp);
+            pdf = lp;
+            return mulv (e.w, lw);
+        }
+    }
     return mk (0.0f, 0.0f, 0.0f);
 }
 
 
-/// `CompositeBSDF::eval`: the sum over a BSDF's components of their (weight,
-/// pdf) toward `wi`, skipping emitters.
+/// `CompositeBSDF::eval` + the MIS bookkeeping of the light-sampling path
+/// (`MIS::update_eval`, sampling.h:173-208): the sum over *every* component of
+/// the slot, each folded in with its own pick probability `b` = `pdfs[i]` from
+/// `prepare`, which is what turns `weight` into the mixture's f/pdf-normalised
+/// quantity and the accumulated `pdf` into the mixture's.
 ///
-/// The two slots are two straight-line evaluations rather than a loop over a
-/// local array.  Both are needed by clspv: a loop whose body indexes a local
-/// array makes clspv diverge on the microfacet kernel (it never returns, at any
-/// -O level), and `(k == 0) ? e0 : e1` on the entries is a `select` between two
-/// distinct objects, which clspv lowers to an OpSelect on a Function pointer --
-/// pointer arithmetic, i.e. CapabilityVariablePointers, which Intel's compiler
-/// aborts on at pipeline creation.  Two call sites with constant slot indices
-/// have neither shape; the cost is a second copy of `component_eval` in the
-/// kernel, which the size measurements have room for.
-///
-/// Skipping emitters is implicit: `component_eval` only answers for a
-/// DIFFUSE/WARD/MICROFACET component and reports pdf 0 otherwise, which is what
-/// the old `continue` did.
+/// The loop runs over the frame-buffer slots rather than over a local array,
+/// for the reason spelled out in `kClosureSlots` (vulkan_types.h): the index is
+/// then a computed index into a storage buffer, not an `OpPtrAccessChain` on a
+/// private array.  Emitters are skipped, exactly as `eval` skips them -- their
+/// contribution is the self-emission term the caller already added, and their
+/// eval is a zero `(weight, pdf)` pair.
 template <unsigned CS>
-inline void components_eval_sum (VK_GLOBAL const FrameParams* fp,
-                                 const ClosureEntryVK& e0,
-                                 const ClosureEntryVK& e1, int ncomp,
-                                 const WardVK& wardp, const Vec3& wov,
-                                 const Vec3& wi, const Vec3& n, float b0,
-                                 float b1, float path_rough, Vec3& w, float& pdf)
+inline void nee_eval_vk (VK_GLOBAL const FrameParams* fp, GlobalPtr base,
+                         unsigned pix, int ncomp, const WardVK& wardp,
+                         const Vec3& wov, const Vec3& wi, const Vec3& n,
+                         float path_rough, Vec3& w, float& pdf)
 {
-    float p0 = 0.0f, p1 = 0.0f;
-    Vec3 w0 = mk (0.0f, 0.0f, 0.0f), w1 = mk (0.0f, 0.0f, 0.0f);
-    if (ncomp > 0)
-        w0 = component_eval<CS> (fp, e0, wardp, wov, wi, n, p0, path_rough);
-    if (ncomp > 1)
-        w1 = component_eval<CS> (fp, e1, wardp, wov, wi, n, p1, path_rough);
-    // Not a plain sum: CompositeBSDF::eval (shading.h:364-374) folds each
-    // lobe in with MIS::update_eval, using the lobe's own pick probability
-    // `b` = pdfs[i] from prepare().  With more than one lobe that is what
-    // turns `weight` into the mixture's f/pdf-normalised quantity and what
-    // scales the pdf by the pick probability, so the MIS weight the caller
-    // computes from it only lines up with the CPU when this matches.
     w   = mk (0.0f, 0.0f, 0.0f);
     pdf = 0.0f;
-    if (ncomp > 0)
-        mis_update_eval_vk (w, pdf, w0, p0, b0);
-    if (ncomp > 1)
-        mis_update_eval_vk (w, pdf, w1, p1, b1);
+    for (int i = 0; i < ncomp; ++i) {
+        const ClosureEntryVK e = ce_load (base, fp, pix, i);
+        if (e.id == EMISSION_ID_VK || e.id == BACKGROUND_ID_VK)
+            continue;
+        float lp      = 0.0f;
+        const Vec3 lw = component_eval<CS> (fp, e, wardp, wov, wi, n, lp,
+                                            path_rough);
+        mis_update_eval_vk (w, pdf, lw, lp, ce_mass (base, fp, pix, i));
+    }
 }
 
 
-/// The NEE evaluation of the whole BSDF toward `wi`: the compile-time set
-/// decides which family is consulted, and the runtime flags only pick between
-/// the families the set actually contains.  `ar/ag/ab` is the accumulated
-/// albedo, which is what the Lambert lobe evaluates to.
+/// `BSDF::sample` for one component of the mixture: the lobe the cdf picked
+/// draws its own direction and reports its `(weight, pdf)` pair, together with
+/// the roughness it hands to the next bounce (`BSDF::Sample::roughness`, i.e.
+/// the alpha `Base(...)` stored in the lobe).
+///
+/// Returns 0 when this kernel does not carry the component's family: the caller
+/// then drops the path, exactly as `CompositeBSDF::sample` drops a sample whose
+/// pdf came back zero.
+///
+/// The families are gated by `CS` at compile time (`if constexpr`), so a kernel
+/// only inlines the samplers its material set can actually produce.
 template <unsigned CS>
-inline void nee_eval_vk (VK_GLOBAL const FrameParams* fp,
-                         const ClosureEntryVK& ce0, const ClosureEntryVK& ce1,
-                         int ncomp, int has_microfacet, int is_ward,
-                         int has_phong, int has_on, int has_mxc, int has_mxd,
-                         const WardVK& wardp, const Vec3& wov, const Vec3& wi,
-                         const Vec3& n, float ar, float ag, float ab, float b0,
-                         float b1, float path_rough, Vec3& w, float& pdf)
+inline int lobe_sample_vk (VK_GLOBAL const FrameParams* fp,
+                           const ClosureEntryVK& e, const WardVK& wardp,
+                           const Vec3& wov, const Vec3& n, float u1, float ry,
+                           float rz, float path_rough, Vec3& wi, Vec3& sw,
+                           float& spdf, float& lobe_rough)
 {
-    if constexpr (CS & CS_MXC) {
-        // A conductor lobe is glossy and its eval is angle dependent (GGX
-        // distribution times the complex Fresnel term), so the accumulated
-        // albedo cannot stand in for it.
-        if (has_mxc) {
-            components_eval_sum<CS> (fp, ce0, ce1, ncomp, wardp, wov, wi, n, b0,
-                                     b1, path_rough, w, pdf);
-            return;
-        }
+    spdf = 0.0f;
+    wi   = mul (wov, -1.0f);
+    // ---- delta lobes ------------------------------------------------------
+    if (e.id == TRANSPARENT_ID_VK) {
+        // A Transparent lobe has exactly one direction -- the incident one,
+        // straight through -- a throughput of one and an infinite pdf
+        // (shading.cpp:1055-1070).  The medium stack also produces it,
+        // replacing a dielectric that lost the priority test.
+        wi   = mul (wov, -1.0f);
+        sw   = mk (1.0f, 1.0f, 1.0f);
+        spdf = inf ();
+        return 1;
     }
-    if constexpr (CS & CS_MXD) {
-        // Same for the dielectric: GGX reflectance weighted by its own Fresnel
-        // term, nothing a cosine lobe can approximate.
-        if (has_mxd) {
-            components_eval_sum<CS> (fp, ce0, ce1, ncomp, wardp, wov, wi, n, b0,
-                                     b1, path_rough, w, pdf);
-            return;
+    if (e.id == REFLECTION_ID_VK || e.id == FRESNEL_REFLECTION_ID_VK) {
+        // Reflection::sample: the reflected direction is the only one there
+        // is, and the lobe's weight is its Fresnel term.
+        const float cosNO = dot (e.N, wov);
+        if (cosNO > 0.0f) {
+            wi   = sub (mul (e.N, 2.0f * cosNO), wov);
+            const float F = fresnel_dielectric_vk (cosNO, e.eta);
+            sw   = mk (F, F, F);
+            spdf = inf ();
+        }
+        return 1;
+    }
+    if (e.id == REFRACTION_ID_VK) {
+        const float Ft = fresnel_refraction_vk (mul (wov, -1.0f), e.N, e.eta,
+                                                wi);
+        sw   = mk (Ft, Ft, Ft);
+        spdf = inf ();
+        return 1;
+    }
+    // ---- diffuse / glossy families ---------------------------------------
+    if constexpr (CS & CS_DIFF) {
+        if (e.id == DIFFUSE_ID_VK) {
+            // The cosine sample must use the same normal the diffuse eval is
+            // defined on (`n`), the way `Diffuse::sample` uses `DiffuseParams.N`.
+            // `e.N` is not filled in for a diffuse component: it is a zero
+            // vector, and the Pixar basis of a zero normal samples a fixed
+            // world hemisphere instead of the one around the surface -- which
+            // put rays under the surface.
+            float pc = 0.0f;
+            wi       = sample_cosine_hemisphere (n, u1, ry, pc);
+            spdf     = pc;
+            sw       = mk (1.0f, 1.0f, 1.0f);
+            // `Diffuse::sample` reports roughness 1 (shading.cpp:316): a
+            // Lambert lobe is by definition fully rough, so the path is "rough"
+            // from here on.  That is not cosmetic -- `regularize_roughness`
+            // widens the *next* glossy lobe to alpha 1 whenever it sees a path
+            // roughness of 1, which turns the glass seen through a diffuse
+            // bounce into a broad refracted smear.
+            lobe_rough = 1.0f;
+            return 1;
         }
     }
     if constexpr (CS & CS_ON) {
-        // Oren-Nayar's eval depends on the roughness between the two
-        // directions, so it cannot ride on the accumulated albedo either.
-        if (has_on) {
-            components_eval_sum<CS> (fp, ce0, ce1, ncomp, wardp, wov, wi, n, b0,
-                                     b1, path_rough, w, pdf);
-            return;
-        }
-    }
-    if constexpr (CS & CS_MF) {
-        if (has_microfacet) {
-            components_eval_sum<CS> (fp, ce0, ce1, ncomp, wardp, wov, wi, n, b0,
-                                     b1, path_rough, w, pdf);
-            return;
-        }
-    }
-    if constexpr (CS & CS_PHONG) {
-        // A phong lobe is glossy, not Lambert, so the light sample has to run
-        // through the component eval (with the lobe's pick probability folded
-        // in) instead of the accumulated-albedo shortcut below.
-        if (has_phong) {
-            components_eval_sum<CS> (fp, ce0, ce1, ncomp, wardp, wov, wi, n, b0,
-                                     b1, path_rough, w, pdf);
-            return;
+        if (e.id == OREN_NAYAR_ID_VK) {
+            // OrenNayarDiffuseLobe::sample_impl: cosine hemisphere about the
+            // lobe's visible normal, then eval there.  The direction pdf is
+            // Lambert's, so only the weight differs from the diffuse branch
+            // (`f` instead of 1).
+            float ow = 0.0f;
+            float op = 0.0f;
+            on_sample_vk (e, wov, u1, ry, wi, ow, op);
+            sw         = mk (ow, ow, ow);
+            spdf       = op;
+            lobe_rough = 1.0f;  // `Base(lobe, N, 1.0f, ...)`
+            return 1;
         }
     }
     if constexpr (CS & CS_WARD) {
-        if (is_ward) {
+        if (e.id == WARD_ID_VK) {
             Vec3 wv;
-            float p = 0.0f;
-            ward_eval_vk (wardp, wov, wi, wv, p);
-            pdf = p;
-            w   = mulv (mk (ar, ag, ab), wv);
-            return;
+            ward_sample_vk (wardp, wov, u1, ry, wi, wv, spdf);
+            sw = wv;
+            return 1;
         }
     }
-    if constexpr (CS & CS_DIFF) {
-        // Diffuse: Diffuse<trans>::eval (shading.cpp:305) returns
-        // weight = Color3(1) and pdf = max(N.wi, 0)/pi.
-        const float NLd = dot (n, wi);
-        pdf = (NLd > 0.0f ? NLd : 0.0f) * 0.31830988618f;
-        w   = mk (ar, ag, ab);
-        return;
+    if constexpr (CS & CS_PHONG) {
+        if (e.id == PHONG_ID_VK) {
+            // Phong::sample (shading.cpp:342-360): the lobe's own cosine-power
+            // draw around the mirror direction, then eval at that direction.
+            float pweight = 0.0f;
+            phong_sample_vk (e, wov, u1, ry, wi, pweight, spdf);
+            sw = mk (pweight, pweight, pweight);
+            return 1;
+        }
     }
-    w   = mk (0.0f, 0.0f, 0.0f);
-    pdf = 0.0f;
+    if constexpr (CS & CS_MF) {
+        if (e.id == MICROFACET_ID_VK) {
+            float lw = 0.0f;
+            mf_sample_vk (e, wov, u1, ry, rz, wi, lw, spdf);
+            sw = mk (lw, lw, lw);
+            // The CPU's MicrofacetBSDF reports `d.roughness()`, i.e. the larger
+            // alpha of the Beckmann slope it built (microfacet_tools_impl.h:224).
+            lobe_rough = e.xalpha > e.yalpha ? e.xalpha : e.yalpha;
+            return 1;
+        }
+    }
+    if constexpr (CS & CS_MXC) {
+        if (e.id == MX_CONDUCTOR_ID_VK) {
+            // sample_turquin_microms_reflection: the bounded VNDF draw, the
+            // reflection, then the full BRDF eval at that direction.  The
+            // weight is a colour (the Fresnel term is per channel).
+            Vec3 ow;
+            mx_conductor_sample_vk (fp, e, wov, u1, ry, wi, ow, spdf,
+                                    lobe_rough, path_rough);
+            sw = ow;
+            return 1;
+        }
+    }
+    if constexpr (CS & CS_MXD) {
+        if (e.id == MX_DIELECTRIC_ID_VK) {
+            // The dielectric samples like the conductor: draw a micro normal
+            // from the bounded VNDF, then reflect or refract off it
+            // (`DielectricBSDF::sample`).
+            Vec3 dw;
+            mx_dielectric_sample_vk (fp, e, wov, u1, ry, rz, wi, dw, spdf,
+                                     lobe_rough, path_rough);
+            sw = dw;
+            return 1;
+        }
+    }
+    if constexpr (CS == CS_ALL) {
+        // Sheen and `oren_nayar_diffuse_bsdf` have no dedicated set bit: the
+        // module builder maps their ids onto kClosureSetAll, so only the `_all`
+        // kernels carry them (see closure_entry_albedo).
+        if (e.id == MX_SHEEN_ID_VK) {
+            sheen_sample_vk (e, wov, u1, ry, path_rough, wi, sw, spdf);
+            lobe_rough = sheen_alpha_vk (e, path_rough);
+            return 1;
+        }
+        if (e.id == MX_OREN_NAYAR_DIFFUSE_ID_VK) {
+            mx_on_sample_vk (e, wov, u1, ry, wi, sw, spdf);
+            lobe_rough = 1.0f;  // `Base(lobe, N, 1.0f, ...)`
+            return 1;
+        }
+    }
+    return 0;
 }
 
 
@@ -4574,34 +5161,14 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             wave_shade_dispatch<MAT>((GlobalPtr)sg, shaderID);
 
             float er = 0.0f, eg = 0.0f, eb = 0.0f;  // emitted
-            float ar = 0.0f, ag = 0.0f, ab = 0.0f;  // albedo / closure weight
-            int is_mirror = 0;
-            int is_ward   = 0;
             // All the closures this material produced are delta closures
-            // (mirror / refraction / transparent).  Then the BSDF has exactly
-            // one outgoing direction per component, the pdf is infinite, and
-            // NEE has nothing to evaluate toward.
+            // (mirror / refraction / transparent): a single outgoing direction
+            // each and an infinite pdf, so a light sample has nothing to
+            // evaluate toward.  `component_eval` answers (0,0) for them and
+            // `power_heuristic_*` would then hand the whole weight to the
+            // sample, so NEE is skipped wholesale -- the same thing the CPU's
+            // infinite `b.pdf` does through `MIS::power_heuristic`.
             int all_delta = 0;
-            // At least one component is a microfacet lobe: then NEE and the
-            // BSDF sample have to go through component_eval / mf_sample_vk
-            // instead of the Lambert shortcut below.
-            int has_microfacet = 0;
-            // At least one component is a phong lobe: same story as the
-            // microfacet flag -- the Lambert shortcut below would otherwise
-            // shade a glossy plate as a diffuse one (uniform instead of a
-            // mirror-direction highlight).
-            int has_phong = 0;
-            // At least one component is an Oren-Nayar lobe: its eval is not
-            // constant in the two directions, so it needs component_eval on
-            // the NEE side and its own sample weight on the BSDF side.
-            int has_on = 0;
-            // At least one component is a MaterialX conductor: GGX with a
-            // complex Fresnel term, which is neither a delta lobe nor a
-            // Lambert one.
-            int has_mxc = 0;
-            // At least one component is a MaterialX dielectric (reflection only,
-            // i.e. the layer has no transmission tint).
-            int has_mxd = 0;
             WardVK wardp;
             long long ci = *(GlobalI64)((GlobalPtr)sg + kOffCi);
             // The medium this boundary declares, and whether the stack already
@@ -4617,60 +5184,41 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             md.ior      = 1.0f;
             md.priority = 0;
             int falsesect = 0;
+            const Vec3 wov = mul(ray.direction, -1.0f);
             if constexpr (HAS_MED) {
-                med_data_vk(sg, p, ci, mul(ray.direction, -1.0f), r.rough, md);
+                med_data_vk(sg, p, ci, wov, r.rough, md);
                 falsesect = med_false_intersection(p, base, pix, md) ? 1 : 0;
             }
-            // Flatten ADD/MUL: glass is `Ks*reflection(N,eta) +
-            // Cs*refraction(N,eta)`, i.e. two components.
-            //
-            // The two slots are one array picked by an *index*, not two
-            // variables picked by a `select` on their addresses.  A select
-            // between two locals is an `OpSelect` on a Function pointer once
-            // clspv lowers it (=> `CapabilityVariablePointers`, which Intel's
-            // driver aborts on), and the merged local array this front end used
-            // to build out of that pair instead makes clspv's
-            // SimplifyPointerBitcastPass oscillate between `[2 x
-            // ClosureEntryVK]`, `[16 x i64]` and `[32 x float]` views of the
-            // same storage: it adds one more GEP every round and never
-            // terminates (measured).  Indexing an array clang laid out itself
-            // keeps every access an `OpAccessChain` on the array's own type.
-            ClosureEntryVK ce[2];
-            ce[0].id  = -1;
-            ce[1].id  = -1;
-            ce[0].off = 0;
-            ce[1].off = 0;
-            int ncomp   = collect_closure_entries(sg, p, ci,
-                                                  mul (ray.direction, -1.0f),
-                                                  ce[0], ce[1], r.rough,
-                                                  falsesect);
-            Vec3 alb0   = mk(0.0f, 0.0f, 0.0f);
-            Vec3 alb1   = mk(0.0f, 0.0f, 0.0f);
+            // Flatten `Ci` into components, one frame-buffer slot each
+            // (collect_closure_entries).  Up to `kClosureSlots` of them, the
+            // device's counterpart of CompositeBSDF's eight (shading.h:429):
+            // every lobe gets its albedo, its pick mass and its share of the
+            // NEE and MIS sums.
+            int ncomp = collect_closure_entries(sg, p, base, pix, ci, wov,
+                                                r.rough, falsesect);
             if (ncomp > 0) {
-                Vec3 wov0 = mul(ray.direction, -1.0f);
-                all_delta = ncomp;
-                // Two constant-slot visits instead of a loop over the pair:
-                // `(k == 0) ? ce0 : ce1` is a `select` between two distinct
-                // objects, which clspv answers with an OpSelect on a Function
-                // pointer (pointer arithmetic, i.e. the capability Intel's
-                // compiler aborts on), and the merged local array it becomes
-                // afterwards is what makes clspv diverge on the microfacet
-                // kernel: a dynamic index into a private array of structs
-                // inside a loop of that size never comes back.
-                auto note_component = [&](const ClosureEntryVK& e,
-                                          Vec3& alb_out) {
+                all_delta = 1;
+                for (int i = 0; i < ncomp; ++i) {
+                    ClosureEntryVK e = ce_load(base, p, pix, i);
                     if (e.id == EMISSION_ID_VK || e.id == BACKGROUND_ID_VK) {
+                        // An emitter is not a lobe: it adds its weight to the
+                        // radiance and takes no part in the pick or the MIS
+                        // sum (CompositeBSDF's eval/sample loops drop it too).
                         er += e.w.x;
                         eg += e.w.y;
                         eb += e.w.z;
-                        all_delta = 0;  // an emitter is not a delta BSDF
-                        return;
+                        all_delta = 0;
+                        continue;
                     }
-                    Vec3 alb = closure_entry_albedo<CS>(p, e, wov0, r.rough);
-                    alb_out  = alb;
-                    ar += alb.x;
-                    ag += alb.y;
-                    ab += alb.z;
+                    // `closure_entry_albedo` is the family's `get_albedo`, i.e.
+                    // the lobe's albedo multiplied by the component weight.
+                    // `prepare` reads it three times (once for the mass, once
+                    // for the normalisation, once for the MIS `b` of every
+                    // sample), so it is cached in the slot.
+                    ce_set_albedo(base, p, pix, i,
+                                  closure_entry_albedo<CS>(p, e, wov, r.rough));
+                    if (!closure_entry_is_delta(e))
+                        all_delta = 0;
                     if constexpr (HAS_WARD) {
                         if (e.id == WARD_ID_VK) {
                             // shading.cpp:73 WardParams { Vec3 N; Vec3 T;
@@ -4683,88 +5231,13 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                             wardp.T  = load_vec((GlobalCVec3)(wp + 12));
                             wardp.ax = *(GlobalFloatCPtr)(wp + 24);
                             wardp.ay = *(GlobalFloatCPtr)(wp + 28);
-                            is_ward   = 1;
-                            all_delta = 0;
                         }
                     }
-                    if constexpr (HAS_DIFF) {
-                        if (e.id == DIFFUSE_ID_VK)
-                            all_delta = 0;
-                    }
-                    if constexpr (HAS_MF) {
-                        if (e.id == MICROFACET_ID_VK) {
-                            // A microfacet lobe is glossy, not delta, and it
-                            // needs its own eval/sample path instead of the
-                            // cosine one.
-                            has_microfacet = 1;
-                            all_delta      = 0;
-                        }
-                    }
-                    if constexpr (HAS_PHONG) {
-                        if (e.id == PHONG_ID_VK) {
-                            // Same for phong: glossy, its own eval/sample.
-                            has_phong = 1;
-                            all_delta = 0;
-                        }
-                    }
-                    if constexpr (HAS_MXC) {
-                        if (e.id == MX_CONDUCTOR_ID_VK) {
-                            has_mxc   = 1;
-                            all_delta = 0;
-                        }
-                    }
-                    if constexpr (HAS_MXD) {
-                        // A dielectric component is neither delta nor Lambert:
-                        // it is the GGX mixture (or, without a transmission
-                        // tint, the Turquin reflection) handled by
-                        // `mx_dielectric_sample_vk` / `component_eval`.
-                        if (e.id == MX_DIELECTRIC_ID_VK) {
-                            has_mxd   = 1;
-                            all_delta = 0;
-                        }
-                    }
-                    if constexpr (HAS_ON) {
-                        if (e.id == OREN_NAYAR_ID_VK) {
-                            // Rough diffuse: cosine sampling, but the weight
-                            // carries f(sigma) instead of a flat albedo.
-                            has_on    = 1;
-                            all_delta = 0;
-                        }
-                    }
-                    if constexpr (HAS_DLTA) {
-                        // Anything in this kernel that is not one of the
-                        // families above: only the delta closures are left.
-                        if (e.id != WARD_ID_VK && e.id != DIFFUSE_ID_VK
-                            && e.id != MICROFACET_ID_VK
-                            && !closure_entry_is_delta(e))
-                            all_delta = 0;
-                    } else {
-                        // No delta closure exists in this kernel, so every
-                        // non-emissive component is glossy by construction.
-                        all_delta = 0;
-                    }
-                };
-                if (ncomp > 0)
-                    note_component (ce[0], alb0);
-                if (ncomp > 1)
-                    note_component (ce[1], alb1);
-                if constexpr (HAS_DLTA) {
-                    if (ncomp == 1
-                        && (ce[0].id == REFLECTION_ID_VK
-                            || ce[0].id == FRESNEL_REFLECTION_ID_VK))
-                        is_mirror = 1;
                 }
-                if (all_delta > 0)
-                    all_delta = 1;
             }
-
-            // CompositeBSDF::prepare's lobe pick probabilities are recomputed
-            // per bounce, below, from the path weight as it stands at that
-            // bounce -- exactly where the CPU calls prepare()
-            // (simpleraytracer.cpp:1155).
-
             // One random triple per bounce, exactly where the CPU takes it
-            // (simpleraytracer.cpp:1103): NEE and the BSDF sample both use it.
+            // (simpleraytracer.cpp:1131-1135): NEE and the BSDF sample both
+            // consume it, so it has to be drawn once, before either.
             Vec3 s3 = sampler.get();
             float xsv = s3.x, ysv = s3.y;
 
@@ -4792,472 +5265,204 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             Vec3 n = load_vec(&sg->N);
             if (dot(n, ray.direction) > 0.0f)
                 n = mul(n, -1.0f);
-            Vec3 wov = mul(ray.direction, -1.0f);
 
             do {
                 if (b == p->max_bounces)
                     break;
-                if (!(ar > 0.0f) && !(ag > 0.0f) && !(ab > 0.0f))
+                // A material that produced no lobe at all (`Ci` empty or a
+                // closure tree the device cannot flatten) has nothing to sample
+                // and nothing to evaluate: the path dies here, the way the CPU's
+                // zero path weight does (simpleraytracer.cpp:1240-1242).
+                if (ncomp <= 0)
                     break;
 
-                // CompositeBSDF::prepare's lobe pick probabilities
-                // (shading.h:322-354): pdfs[i] = weights[i] . (path_weight *
-                // albedo_i) / sum(path_weight), normalised by their total the way
-                // prepare() does.  The NEE evaluation of a multi-lobe mixture
-                // needs them: CompositeBSDF::eval folds each lobe in with
-                // MIS::update_eval using its own pick probability, so a plain
-                // sum of the lobes gives a different (weight, pdf) pair --
-                // visible as a systematic energy difference on glossy two-lobe
-                // materials.
-                float pk0 = 0.0f, pk1 = 0.0f;
-                {
-                    const float msum = w.x + w.y + w.z;
-                    if (msum > 0.0f && ncomp > 0) {
-                        pk0 = (alb0.x * w.x + alb0.y * w.y + alb0.z * w.z) / msum;
-                        pk1 = (alb1.x * w.x + alb1.y * w.y + alb1.z * w.z) / msum;
-                    }
-                    const float ptot = pk0 + pk1;
-                    if (ptot > 0.0f) {
-                        pk0 /= ptot;
-                        pk1 /= ptot;
-                    }
+            // CompositeBSDF::prepare (shading.h:322-354), once per bounce: a
+            // lobe's mass is `weights[i] . (path_weight * albedo_i) /
+            // sum(path_weight)`, divided by their total unless the path is past
+            // the roulette depth and the total is already below one.
+            //
+            // That division *is* the CPU's Russian roulette: past `rr_depth`
+            // the masses stay raw, so the cdf covers only part of [0,1), a draw
+            // in the gap samples nothing (`sample` returns an empty sample and
+            // the path dies) and the lobes that do get picked divide by their
+            // raw mass, which is exactly the survival reweighting.
+            {
+                const float msum = w.x + w.y + w.z;
+                const int absorb = (b >= p->rr_depth) ? 1 : 0;
+                float total      = 0.0f;
+                for (int i = 0; i < ncomp; ++i) {
+                    const Vec3 alb = ce_albedo(base, p, pix, i);
+                    float m        = 0.0f;
+                    if (msum > 0.0f)
+                        m = (alb.x * w.x + alb.y * w.y + alb.z * w.z) / msum;
+                    ce_set_mass(base, p, pix, i, m);
+                    total += m;
                 }
+                if ((!absorb && total > 0.0f) || total > 1.0f) {
+                    for (int i = 0; i < ncomp; ++i)
+                        ce_set_mass(base, p, pix, i,
+                                    ce_mass(base, p, pix, i) / total);
+                }
+            }
 
-                // ---- explicit background sampling (NEE) ---------------------
-                // Mirrors simpleraytracer.cpp:1137-1155: sample a direction
-                // from the background importance table, evaluate the closure
-                // toward it, MIS-weight it against the closure's own pdf, and
-                // shoot a shadow ray.
-                if (p->bg_res > 0 && !all_delta) {
-                    Vec3 bg_dir;
-                    float bg_pdf = 0.0f;
-                    Vec3 bgv
-                        = background_sample(p, base, xsv, ysv, bg_dir, bg_pdf);
+            // ---- explicit background sampling (NEE) -------------------------
+            // Mirrors simpleraytracer.cpp:1137-1155: sample a direction from
+            // the background importance table, evaluate the closure toward it,
+            // MIS-weight it against the closure's own pdf, and shoot a shadow
+            // ray.
+            if (p->bg_res > 0 && !all_delta) {
+                Vec3 bg_dir;
+                float bg_pdf = 0.0f;
+                Vec3 bgv
+                    = background_sample(p, base, xsv, ysv, bg_dir, bg_pdf);
+                float bpdf = 0.0f;
+                Vec3 bwt3  = mk(0.0f, 0.0f, 0.0f);
+                nee_eval_vk<CS>(p, base, pix, ncomp, wardp, wov, bg_dir, n,
+                                r.rough, bwt3, bpdf);
+                const float mis = power_heuristic_weight_weight(bg_pdf, bpdf);
+                Vec3 contrib    = mulv(mulv(w, bwt3),
+                                       mk(bgv.x * mis, bgv.y * mis,
+                                          bgv.z * mis));
+                if (contrib.x + contrib.y + contrib.z > 0.0f) {
+                    // Publish the shadow ray instead of tracing it: the next
+                    // intersection wave walks it, the next shading wave adds
+                    // `contrib` if it got through.
+                    wf_fp(base, p->wf_p_x)[pix]      = P.x;
+                    wf_fp(base, p->wf_p_y)[pix]      = P.y;
+                    wf_fp(base, p->wf_p_z)[pix]      = P.z;
+                    wf_ip(base, p->wf_s_skip1)[pix] = hit.id;
+                    wf_fp(base, p->wf_bgdir_x)[pix]  = bg_dir.x;
+                    wf_fp(base, p->wf_bgdir_y)[pix]  = bg_dir.y;
+                    wf_fp(base, p->wf_bgdir_z)[pix]  = bg_dir.z;
+                    wf_fp(base, p->wf_bgc_r)[pix]    = contrib.x;
+                    wf_fp(base, p->wf_bgc_g)[pix]    = contrib.y;
+                    wf_fp(base, p->wf_bgc_b)[pix]    = contrib.z;
+                    wf_ip(base, p->wf_nee_pending)[pix] |= 1;
+                }
+            }
+
+            // ---- explicit light sampling (NEE) -----------------------------
+            // Mirrors simpleraytracer.cpp:1158-1216: pick a light primitive
+            // uniformly, sample a point on it, evaluate the BSDF toward it,
+            // MIS-weight, shoot a shadow ray, and shade the light primitive to
+            // get its emitted radiance.
+            if (scene.nlightprims > 0 && !all_delta) {
+                const float light_pick_pdf = 1.0f / (float)scene.nlightprims;
+                float xl                   = xsv * (float)scene.nlightprims;
+                int ls                     = (int)__builtin_floorf(xl);
+                xl -= (float)ls;
+                int lid = scene.lightprims[ls];
+                if (lid != hit.id) {
+                    LightSampleVK lsmp = light_sample(scene, lid, P, xl, ysv);
+                    // CPU: b = result.bsdf.eval(-sg.I, sample.dir), so both the
+                    // weight and the pdf come from the closure itself.
                     float bpdf = 0.0f;
                     Vec3 bwt3  = mk(0.0f, 0.0f, 0.0f);
-                    nee_eval_vk<CS>(p, ce[0], ce[1], ncomp, has_microfacet, is_ward,
-                                    has_phong, has_on, has_mxc, has_mxd, wardp,
-                                    wov, bg_dir, n, ar, ag, ab, pk0, pk1,
+                    nee_eval_vk<CS>(p, base, pix, ncomp, wardp, wov, lsmp.dir, n,
                                     r.rough, bwt3, bpdf);
-                    const float mis = power_heuristic_weight_weight(bg_pdf, bpdf);
-                    Vec3 contrib = mulv(mulv(w, bwt3),
-                                        mk(bgv.x * mis, bgv.y * mis,
-                                           bgv.z * mis));
+                    float mis = power_heuristic_eval_weight(
+                        light_pick_pdf * lsmp.pdf, bpdf);
+                    Vec3 contrib = mulv(mulv(w, bwt3), mk(mis, mis, mis));
                     if (contrib.x + contrib.y + contrib.z > 0.0f) {
-                        // Publish the shadow ray instead of tracing it: the
-                        // next intersection wave walks it, the next shading
-                        // wave adds `contrib` if it got through.
+                        // Same hand-off as the background ray above; the light
+                        // point is shaded when the result comes back, because
+                        // that needs `sg` and the shader dispatch.
                         wf_fp(base, p->wf_p_x)[pix]      = P.x;
                         wf_fp(base, p->wf_p_y)[pix]      = P.y;
                         wf_fp(base, p->wf_p_z)[pix]      = P.z;
                         wf_ip(base, p->wf_s_skip1)[pix] = hit.id;
-                        wf_fp(base, p->wf_bgdir_x)[pix]  = bg_dir.x;
-                        wf_fp(base, p->wf_bgdir_y)[pix]  = bg_dir.y;
-                        wf_fp(base, p->wf_bgdir_z)[pix]  = bg_dir.z;
-                        wf_fp(base, p->wf_bgc_r)[pix]    = contrib.x;
-                        wf_fp(base, p->wf_bgc_g)[pix]    = contrib.y;
-                        wf_fp(base, p->wf_bgc_b)[pix]    = contrib.z;
-                        wf_ip(base, p->wf_nee_pending)[pix] |= 1;
+                        wf_fp(base, p->wf_ldir_x)[pix]   = lsmp.dir.x;
+                        wf_fp(base, p->wf_ldir_y)[pix]   = lsmp.dir.y;
+                        wf_fp(base, p->wf_ldir_z)[pix]   = lsmp.dir.z;
+                        wf_fp(base, p->wf_l_tmax)[pix]   = lsmp.dist;
+                        wf_fp(base, p->wf_l_u)[pix]      = lsmp.u;
+                        wf_fp(base, p->wf_l_v)[pix]      = lsmp.v;
+                        wf_ip(base, p->wf_l_lid)[pix]    = lid;
+                        wf_fp(base, p->wf_lc_r)[pix]     = contrib.x;
+                        wf_fp(base, p->wf_lc_g)[pix]     = contrib.y;
+                        wf_fp(base, p->wf_lc_b)[pix]     = contrib.z;
+                        wf_ip(base, p->wf_nee_pending)[pix] |= 2;
                     }
                 }
+            }
 
-                // ---- explicit light sampling (NEE) -------------------------
-                // Mirrors simpleraytracer.cpp:1129-1187: pick a light
-                // primitive uniformly, sample a point on it, evaluate the
-                // (Lambert) BSDF toward it, MIS-weight, shoot a shadow ray, and
-                // shade the light primitive to get its emitted radiance.
-                if (scene.nlightprims > 0 && !all_delta) {
-                    const float light_pick_pdf = 1.0f / (float)scene.nlightprims;
-                    float xl                   = xsv * (float)scene.nlightprims;
-                    int ls                     = (int)__builtin_floorf(xl);
-                    xl -= (float)ls;
-                    int lid = scene.lightprims[ls];
-                    if (lid != hit.id) {
-                        LightSampleVK lsmp = light_sample(scene, lid, P, xl, ysv);
-                        // CPU: b = result.bsdf.eval(-sg.I, sample.dir), so both
-                        // the weight and the pdf come from the closure itself.
-                        float bpdf = 0.0f;
-                        Vec3 bwt3  = mk(0.0f, 0.0f, 0.0f);
-                        nee_eval_vk<CS>(p, ce[0], ce[1], ncomp, has_microfacet, is_ward,
-                                        has_phong, has_on, has_mxc, has_mxd,
-                                        wardp, wov, lsmp.dir, n, ar, ag, ab, pk0,
-                                        pk1, r.rough, bwt3, bpdf);
-                        float mis = power_heuristic_eval_weight(
-                            light_pick_pdf * lsmp.pdf, bpdf);
-                        Vec3 contrib
-                            = mulv(mulv(w, bwt3), mk(mis, mis, mis));
-                        if (contrib.x + contrib.y + contrib.z > 0.0f) {
-                            // Same hand-off as the background ray above; the
-                            // light point is shaded when the result comes back,
-                            // because that needs `sg` and the shader dispatch.
-                            wf_fp(base, p->wf_p_x)[pix]      = P.x;
-                            wf_fp(base, p->wf_p_y)[pix]      = P.y;
-                            wf_fp(base, p->wf_p_z)[pix]      = P.z;
-                            wf_ip(base, p->wf_s_skip1)[pix] = hit.id;
-                            wf_fp(base, p->wf_ldir_x)[pix]   = lsmp.dir.x;
-                            wf_fp(base, p->wf_ldir_y)[pix]   = lsmp.dir.y;
-                            wf_fp(base, p->wf_ldir_z)[pix]   = lsmp.dir.z;
-                            wf_fp(base, p->wf_l_tmax)[pix]   = lsmp.dist;
-                            wf_fp(base, p->wf_l_u)[pix]      = lsmp.u;
-                            wf_fp(base, p->wf_l_v)[pix]      = lsmp.v;
-                            wf_ip(base, p->wf_l_lid)[pix]    = lid;
-                            wf_fp(base, p->wf_lc_r)[pix]     = contrib.x;
-                            wf_fp(base, p->wf_lc_g)[pix]     = contrib.y;
-                            wf_fp(base, p->wf_lc_b)[pix]     = contrib.z;
-                            wf_ip(base, p->wf_nee_pending)[pix] |= 2;
-                        }
-                    }
-                }
-
-                // ---- Russian roulette (shading.h:356-386, :411-438) ---------
-                float rx = s3.x;
-                float pdf0 = 1.0f;
-                if (b >= p->rr_depth) {
-                    float msum = w.x + w.y + w.z;
-                    float sel  = (msum > 0.0f)
-                                     ? (ar * w.x + ag * w.y + ab * w.z) / msum
-                                     : 0.0f;
-                    if (sel > 1.0f)
-                        sel = 1.0f;  // total > 1 gets renormalised
-                    if (!(rx < sel))
-                        break;  // absorbed
-                    pdf0 = sel;
-                    rx /= sel;
-                    if (rx > 0.99999994f)
-                        rx = 0.99999994f;
-                    ar /= sel;
-                    ag /= sel;
-                    ab /= sel;
-                }
-
-                // ---- BSDF sampling -----------------------------------------
-                // Initialised to the mirrored incident direction, the same
-                // fallback every sample_* helper uses when it has no valid
-                // draw: `r.dir` below must never carry uninitialised private
-                // memory, even on the branches that sample nothing (the path
-                // dies there anyway -- `r.active` is cleared at the top of the
-                // body and only the live branches set it again).
-                Vec3 wi       = mul(wov, -1.0f);
-                float sweight = 1.0f;
-                // Path roughness the sampled lobe hands to the next bounce:
-                // `GGXDist::roughness()` of the lobe that was picked, 0 for
-                // everything that is not a grazing-angle microfacet lobe.
-                float lobe_rough = 0.0f;
-                // Same value as a colour: the conductor lobe's weight carries
-                // its per-channel Fresnel term, so it cannot be a scalar.
-                Vec3 sweight_v = mk(1.0f, 1.0f, 1.0f);
-                float wmulr = ar, wmulg = ag, wmulb = ab;
-                if (all_delta) {
-                    // CompositeBSDF::sample over the flattened components:
-                    // pick one with rx, multiply its weight by
-                    // weights[i] * (1/pdfs[i]).
-                    float msum = w.x + w.y + w.z;
-                    float p0 = 0.0f, p1 = 0.0f;
-                    if (msum > 0.0f) {
-                        p0 = (alb0.x * w.x + alb0.y * w.y + alb0.z * w.z) / msum;
-                        p1 = (alb1.x * w.x + alb1.y * w.y + alb1.z * w.z) / msum;
-                    }
-                    // The masses the way prepare() computed them, kept before
-                    // the normalisation below: past rr_depth those raw values
-                    // are the pdfs CompositeBSDF::sample divides by.
-                    const float raw0 = p0, raw1 = p1;
-                    float ptot = p0 + p1;
-                    if (!(ptot > 0.0f))
-                        break;  // nothing this BSDF can sample
-                    int pick    = 0;
-                    float share = p0 / ptot;
-                    float prob  = share;
-                    if (!(rx < share)) {
-                        pick = 1;
-                        prob = p1 / ptot;
-                        rx   = (rx - share) / prob;
-                    } else {
-                        rx = rx / share;
-                    }
-                    // `prob > 0` is not enough: a denormal pick probability
-                    // turns the `1 / prob` below into inf, and an infinite
-                    // throughput poisons every later bounce.  Same rule
-                    // mis_update_eval_vk already applies to `1 / b`.
-                    if (!(prob >= 1.17549435e-38f))  // FLT_MIN
-                        break;
-                    const ClosureEntryVK& e = ce[pick];
-                    float cw                = 0.0f;
-                    if (e.id == REFLECTION_ID_VK
-                        || e.id == FRESNEL_REFLECTION_ID_VK) {
-                        // Reflection::sample: the reflected direction is the
-                        // only one, weight = Fresnel.
-                        float cosNO = dot(e.N, wov);
-                        if (cosNO > 0.0f) {
-                            wi      = sub(mul(e.N, 2.0f * cosNO), wov);
-                            cw      = fresnel_dielectric_vk(cosNO, e.eta);
-                            bsdf_pdf = inf();
-                        }
-                    } else if (e.id == REFRACTION_ID_VK) {
-                        float Ft = fresnel_refraction_vk(mul(wov, -1.0f), e.N,
-                                                         e.eta, wi);
-                        cw       = Ft;
-                        bsdf_pdf = inf();
-                    } else if (e.id == TRANSPARENT_ID_VK) {
-                        wi       = mul(wov, -1.0f);
-                        cw       = 1.0f;
-                        bsdf_pdf = inf();
-                    } else {
-                        // A delta closure the device does not implement yet
-                        // (the MaterialX dielectric and medium ids are still on
-                        // the host only).  Contributes nothing on purpose: a
-                        // zero weight with a finite direction, so the path
-                        // ends with a well-defined ray instead of a direction
-                        // the sampler never wrote.
-                        wi       = mul(wov, -1.0f);
-                        cw       = 0.0f;
-                        bsdf_pdf = 0.0f;
-                    }
-                    // CompositeBSDF::prepare (shading.h:343) stops normalising
-                    // the lobe masses once the path is past rr_depth -- the
-                    // host calls it with `absorb = b >= rr_depth` -- and
-                    // CompositeBSDF::sample then divides the lobe weight by
-                    // that *raw* mass (shading.h:385).  For a delta specular
-                    // lobe the raw mass is the lobe's own Fresnel term, so the
-                    // two cancel and the CPU carries on with the closure
-                    // weight alone.  Dividing by the normalised probability
-                    // instead costs one extra factor of F per bounce past
-                    // rr_depth, which is what left the mirror caustic darker
-                    // than the CPU's.
-                    float div = prob;
-                    if (b >= p->rr_depth && ptot <= 1.0f) {
-                        const float raw = pick ? raw1 : raw0;
-                        if (raw > 0.0f)
-                            div = raw;
-                    }
-                    wmulr = e.w.x * cw / div;
-                    wmulg = e.w.y * cw / div;
-                    wmulb = e.w.z * cw / div;
-                } else if (is_mirror) {
-                    float cosNO = dot(n, wov);
-                    wi          = sub(mul(n, 2.0f * cosNO), wov);
-                    bsdf_pdf    = inf();
-                } else if ((HAS_MF && has_microfacet)
-                           || (HAS_MXD && has_mxd)) {
-                    // Glass is a two-lobe mixture (transmission + reflection),
-                    // and so is the same shape built with a dielectric over a
-                    // diffuse base.  Pick a lobe by its solid-angle share, sample
-                    // that lobe, then fold the other lobe's eval toward the
-                    // chosen direction in with the balance heuristic -- exactly
-                    // CompositeBSDF::sample (shading.h:376-403).
-                    float msum = w.x + w.y + w.z;
-                    float p0 = 0.0f, p1 = 0.0f;
-                    if (msum > 0.0f) {
-                        p0 = (alb0.x * w.x + alb0.y * w.y + alb0.z * w.z) / msum;
-                        p1 = (alb1.x * w.x + alb1.y * w.y + alb1.z * w.z) / msum;
-                    }
-                    float ptot = p0 + p1;
-                    if (!(ptot > 0.0f))
-                        break;
-                    p0 /= ptot;
-                    p1 /= ptot;
-                    int pick   = (rx < p0) ? 0 : 1;
-                    float prob = pick ? p1 : p0;
-                    // Denormal pick probability would make the `1 / prob` in
-                    // `outw` below inf, i.e. a non-finite throughput.  A lobe
-                    // the mixture picks with (almost) no probability is
-                    // unsamplable: leave the weight at zero and let the path
-                    // die.
-                    if (!(prob >= 1.17549435e-38f))  // FLT_MIN
-                        break;
-                    float u1 = pick ? (rx - p0) / prob : rx / p0;
-                    if (u1 > 0.99999994f)
-                        u1 = 0.99999994f;
-                    const ClosureEntryVK& e = ce[pick];
-                    Vec3 sw                 = mk(0.0f, 0.0f, 0.0f);
-                    float spdf              = 0.0f;
-                    if (e.id == TRANSPARENT_ID_VK) {
-                        // A Transparent lobe has exactly one direction -- the
-                        // incident one, straight through -- a throughput of one
-                        // and an infinite pdf, so the balance heuristic below
-                        // hands the sample entirely to it (its eval is zero,
-                        // shading.cpp:1055-1070).  The medium stack also
-                        // produces this lobe, replacing a dielectric that lost
-                        // the priority test.
-                        wi   = mul(wov, -1.0f);
-                        sw   = mk(1.0f, 1.0f, 1.0f);
-                        spdf = inf();
-                    } else if (e.id == MICROFACET_ID_VK) {
-                        float lw = 0.0f;
-                        mf_sample_vk(e, wov, u1, s3.y, s3.z, wi, lw, spdf);
-                        sw = mk(lw, lw, lw);
-                        // The CPU's MicrofacetBSDF reports `d.roughness()`, i.e.
-                        // the larger alpha of the Beckmann slope it built
-                        // (microfacet_tools_impl.h:224).
-                        lobe_rough = e.xalpha > e.yalpha ? e.xalpha : e.yalpha;
-                    } else if constexpr (HAS_MXD) {
-                        // The dielectric lobe samples like the conductor: draw a
-                        // micro normal from the bounded VNDF, then either
-                        // reflect or refract off it (`DielectricBSDF::sample`).
-                        if (e.id == MX_DIELECTRIC_ID_VK) {
-                            Vec3 dw;
-                            mx_dielectric_sample_vk(p, e, wov, u1, s3.y, s3.z,
-                                                    wi, dw, spdf, lobe_rough,
-                                                    r.rough);
-                            sw = dw;
-                        } else if constexpr (HAS_DIFF) {
-                            if (e.id == DIFFUSE_ID_VK) {
-                                // The cosine sample must use the same normal
-                                // the diffuse eval is defined on (`n`), the way
-                                // `Diffuse::sample` uses `DiffuseParams.N`.
-                                // `e.N` is not filled in for a diffuse
-                                // component: it is a zero vector, and the
-                                // Pixar basis of a zero normal samples a fixed
-                                // world hemisphere instead of the one around
-                                // the surface -- which put rays under the
-                                // surface and made the dielectric lobe eval at
-                                // grazing directions blow up.
-                                float pc = 0.0f;
-                                wi       = sample_cosine_hemisphere(n, u1, s3.y,
-                                                                    pc);
-                                spdf     = pc;
-                                sw       = mk(1.0f, 1.0f, 1.0f);
-                                // `Diffuse::sample` reports roughness 1
-                                // (shading.cpp:316): a Lambert lobe is by
-                                // definition fully rough, so the path is
-                                // "rough" from here on.  That is not cosmetic
-                                // -- `regularize_roughness` widens the *next*
-                                // glossy lobe to alpha 1 whenever it sees a
-                                // path roughness of 1, which is what turns the
-                                // glass seen through a diffuse bounce into a
-                                // broad refracted smear.  Leaving this at 0
-                                // keeps the glass sharp and makes the floor
-                                // caustics far too concentrated.
-                                lobe_rough = 1.0f;
-                            } else {
-                                break;  // this lobe cannot be sampled
-                            }
-                        } else {
-                            break;  // this lobe cannot be sampled
-                        }
-                    } else if constexpr (HAS_DIFF) {
-                        if (e.id == DIFFUSE_ID_VK) {
-                            float pc = 0.0f;
-                            wi       = sample_cosine_hemisphere(n, u1, s3.y,
-                                                                pc);
-                            spdf     = pc;
-                            sw       = mk(1.0f, 1.0f, 1.0f);
-                        } else {
-                            break;  // this lobe cannot be sampled
-                        }
-                    } else {
-                        break;  // this lobe cannot be sampled
-                    }
-                    Vec3 outw = mul(mulv(e.w, sw), 1.0f / prob);
-                    // CompositeBSDF::sample drops the whole sample when the lobe
-                    // it picked reports a zero pdf (shading.h:387-388).  It has
-                    // to: a micro normal the sampler drew at the very edge of the
-                    // lobe has `D_refl_D -> 0`, which makes the lobe's own value
-                    // `G2_G1 * G1 / D_refl_D` blow up *and* its pdf vanish, so
-                    // the sample is pure noise the CPU never adds.  Merging the
-                    // other lobe into it instead (below) would divide that
-                    // eval by the pick probability alone -- a firefly.
-                    if (!(spdf > 0.0f)) {
-                        w = mk(0.0f, 0.0f, 0.0f);
+            // ---- BSDF sampling (CompositeBSDF::sample, shading.h:376-403) ----
+            //
+            // One component is picked by the cdf of the masses `prepare` left in
+            // the slots (`rx < pdfs[i] + accum`, so a zero mass is never picked
+            // and a draw past the end of the cdf is a roulette kill), that
+            // component is sampled on its own, its weight becomes
+            // `weights[i] * (1 / pdfs[i])` and its pdf `pdfs[i]` times the
+            // lobe's, and then *every other* component is folded in through
+            // `MIS::update_eval` with *its own* mass as the probability.
+            Vec3 wi          = mul(wov, -1.0f);
+            float lobe_rough = 0.0f;
+            {
+                const float rx = s3.x;
+                float accum    = 0.0f;
+                int pick       = -1;
+                for (int i = 0; i < ncomp; ++i) {
+                    const float m = ce_mass(base, p, pix, i);
+                    if (m > 0.0f && rx < accum + m) {
+                        pick = i;
                         break;
                     }
-                    spdf *= prob;
-                    const ClosureEntryVK& oe = ce[pick ? 0 : 1];
-                    if (oe.id >= 0 && oe.id != EMISSION_ID_VK
-                        && oe.id != BACKGROUND_ID_VK) {
-                        float op = 0.0f;
-                        Vec3 ow  = component_eval<CS>(p, oe, wardp, wov, wi, n,
-                                                      op, r.rough);
-                        mis_update_eval_vk(outw, spdf, ow, op, pick ? p0 : p1);
-                    }
-                    w        = mulv(w, outw);
-                    bsdf_pdf = spdf;
-                } else if (is_ward) {
-                    Vec3 wv;
-                    float wp = 0.0f;
-                    ward_sample_vk(wardp, wov, rx, s3.y, wi, wv, wp);
-                    bsdf_pdf = wp * pdf0;
-                    sweight  = wv.x;
-                    if (!(wp > 0.0f)) {
-                        w.x = 0.0f;
-                        w.y = 0.0f;
-                        w.z = 0.0f;
-                    }
-                } else if (HAS_PHONG && has_phong) {
-                    // Phong::sample (shading.cpp:342-360): the lobe's own
-                    // cosine-power draw around the mirror direction, then eval
-                    // at that direction for the (weight, pdf) pair.
-                    float pw      = 0.0f;
-                    float pweight = 0.0f;
-                    phong_sample_vk(ce[0], wov, rx, s3.y, wi, pweight, pw);
-                    bsdf_pdf = pw * pdf0;
-                    sweight  = pweight;
-                    if (!(pw > 0.0f)) {
-                        w.x = 0.0f;
-                        w.y = 0.0f;
-                        w.z = 0.0f;
-                    }
-                } else if (HAS_ON && has_on) {
-                    // OrenNayarDiffuseLobe::sample_impl: cosine hemisphere
-                    // about the lobe's visible normal, then eval there.  The
-                    // direction pdf is Lambert's, so only the weight differs
-                    // from the diffuse branch below (`f` instead of 1).
-                    float ow = 0.0f;
-                    float op = 0.0f;
-                    on_sample_vk(ce[0], wov, rx, s3.y, wi, ow, op);
-                    bsdf_pdf = op * pdf0;
-                    sweight  = ow;
-                    if (!(op > 0.0f)) {
-                        w.x = 0.0f;
-                        w.y = 0.0f;
-                        w.z = 0.0f;
-                    }
-                } else if (HAS_MXC && has_mxc) {
-                    // sample_turquin_microms_reflection: the bounded VNDF draw,
-                    // the reflection, then the full BRDF eval at that direction.
-                    // The weight is a colour (the Fresnel term is per channel),
-                    // so it rides in `sweight_v` instead of `sweight`.
-                    Vec3 ow;
-                    float op = 0.0f;
-                    mx_conductor_sample_vk(p, ce[0], wov, rx, s3.y, wi, ow, op,
-                                           lobe_rough, r.rough);
-                    bsdf_pdf  = op * pdf0;
-                    sweight_v = ow;
-                    if (!(op > 0.0f)) {
-                        w.x = 0.0f;
-                        w.y = 0.0f;
-                        w.z = 0.0f;
-                    }
-                } else if constexpr (HAS_DIFF) {
-                    // Sampling::sample_cosine_hemisphere (sampling.h:92).
-                    float pdf_cos = 0.0f;
-                    wi            = sample_cosine_hemisphere(n, rx, s3.y, pdf_cos);
-                    bsdf_pdf      = pdf_cos;
-                    // A pure-diffuse material lands here rather than in the
-                    // mixture above; `Diffuse::sample` reports roughness 1
-                    // either way (shading.cpp:316).
-                    lobe_rough = 1.0f;
-                } else {
-                    break;  // no family in this kernel can sample this BSDF
+                    accum += m;
                 }
-                if (all_delta) {
-                    w = mulv(w, mk(wmulr, wmulg, wmulb));
-                } else if (!((HAS_MF && has_microfacet)
-                             || (HAS_MXD && has_mxd))) {
-                    // Single-lobe families: the throughput factor is the
-                    // component weight, which for all of them except the
-                    // dielectric *is* the albedo -- that one samples through the
-                    // mixture branch above instead, where the pick probability
-                    // and the other lobe's eval are already folded in.
-                    if constexpr (HAS_MXC) {
-                        if (has_mxc)
-                            w = mulv(w, mulv(mk(ar, ag, ab), sweight_v));
-                        else
-                            w = mulv(w, mk(ar * sweight, ag * sweight,
-                                           ab * sweight));
-                    } else {
-                        w = mulv(w, mk(ar * sweight, ag * sweight, ab * sweight));
-                    }
+                // No component covers the draw: past the roulette depth the
+                // masses stay raw, so the cdf can end short of one and this is
+                // the roulette absorbing the path (`sample` returns {} and the
+                // host's `path_weight` dies).
+                if (pick < 0)
+                    break;
+                const float prob = ce_mass(base, p, pix, pick);
+                // `prob > 0` is not enough: a denormal mass turns the `1/prob`
+                // below into inf and an infinite throughput poisons every later
+                // bounce.
+                if (!(prob >= 1.17549435e-38f))  // FLT_MIN
+                    break;
+                const ClosureEntryVK e = ce_load(base, p, pix, pick);
+                // `rx = (rx - accum) / pdfs[i]`, clamped into [0,1) exactly as
+                // the host does (shading.h:382-383).
+                float u1 = (rx - accum) / prob;
+                if (u1 < 0.0f)
+                    u1 = 0.0f;
+                if (u1 > 0.99999994f)
+                    u1 = 0.99999994f;
+                Vec3 sw    = mk(1.0f, 1.0f, 1.0f);
+                float spdf = 0.0f;
+                if (!lobe_sample_vk<CS>(p, e, wardp, wov, n, u1, s3.y, s3.z,
+                                        r.rough, wi, sw, spdf, lobe_rough))
+                    break;  // no family in this kernel can sample this lobe
+                Vec3 outw = mul(mulv(e.w, sw), 1.0f / prob);
+                // CompositeBSDF::sample drops the whole sample when the lobe it
+                // picked reports a zero pdf (shading.h:387-388).  It has to: a
+                // micro normal the sampler drew at the very edge of the lobe has
+                // `D_refl_D -> 0`, which makes the lobe's own value
+                // `G2_G1 * G1 / D_refl_D` blow up *and* its pdf vanish, so the
+                // sample is pure noise the CPU never adds -- merging the other
+                // lobes into it instead would divide that eval by the pick
+                // probability alone, i.e. a firefly.
+                if (!(spdf > 0.0f)) {
+                    w = mk(0.0f, 0.0f, 0.0f);
+                    break;
                 }
+                spdf *= prob;
+                for (int j = 0; j < ncomp; ++j) {
+                    if (j == pick)
+                        continue;
+                    const ClosureEntryVK oe = ce_load(base, p, pix, j);
+                    if (oe.id == EMISSION_ID_VK || oe.id == BACKGROUND_ID_VK)
+                        continue;
+                    float op      = 0.0f;
+                    const Vec3 ow = component_eval<CS>(p, oe, wardp, wov, wi, n,
+                                                       op, r.rough);
+                    mis_update_eval_vk(outw, spdf, ow, op,
+                                       ce_mass(base, p, pix, j));
+                }
+                w        = mulv(w, outw);
+                bsdf_pdf = spdf;
+            }
                 // ---- medium bookkeeping across the boundary ----------------
                 // `transmitted = sg.Ng.dot(p.wi) < 0` (simpleraytracer.cpp:1230):
                 // a direction under the geometric normal goes *through* the

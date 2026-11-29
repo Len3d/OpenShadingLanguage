@@ -2177,6 +2177,15 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
         = take(npix * (size_t)kMediumMaxEntries * sizeof(int));
     size_t wf_med_depth = take(npix * sizeof(int));
     size_t wf_med_size  = take(npix * sizeof(int));
+    /// The flattened closure components, one `kClosureSlots` block per pixel.
+    /// Written and read inside a single shading invocation, so nothing here has
+    /// to survive a wave; it lives in the frame buffer only because a runtime
+    /// index into a local array of structs is a `CapabilityVariablePointers`
+    /// access chain that Intel's pipeline compiler aborts on.
+    size_t wf_ce_f = take(npix * (size_t)kClosureSlots
+                          * (size_t)kClosureSlotFloats * sizeof(float));
+    size_t wf_ce_i = take(npix * (size_t)kClosureSlots
+                          * (size_t)kClosureSlotInts * sizeof(int));
     // One bucket of pixel indices per material.  Each bucket is padded to a
     // whole workgroup because a dispatch always covers whole workgroups; the
     // device's bucket_tail pass fills the padding with the sentinel the
@@ -2443,6 +2452,8 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fp.wf_med_entry      = (long long)wf_med_entry;
     fp.wf_med_depth      = (long long)wf_med_depth;
     fp.wf_med_size       = (long long)wf_med_size;
+    fp.wf_ce_f           = (long long)wf_ce_f;
+    fp.wf_ce_i           = (long long)wf_ce_i;
     fp.wf_bucket_index   = (long long)wf_bucket_index;
     fp.wf_mat_count      = (long long)wf_mat_count;
     fp.wf_dispatch_args  = (long long)wf_dispatch_args;

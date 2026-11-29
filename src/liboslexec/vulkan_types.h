@@ -81,6 +81,24 @@ static const unsigned kClosureSetAll   = 1023u;
 static const int kMediumMaxEntries = 8;
 static const int kMediumStride     = 9;
 
+/// Flattened closure components a material can contribute, and the storage of
+/// one of them in the frame buffer (see `wf_ce_f` in FrameParams).
+///
+/// testrender's `CompositeBSDF` holds up to `MaxEntries` = 8 weighted lobes and
+/// picks, samples and MIS-blends every one of them, so a layered MaterialX
+/// material (`layer(top, layer(top, base))`) needs four slots where a matte or
+/// glass material needs one or two.  The device used to keep exactly two.
+///
+/// One slot is `ClosureEntryVK` plus the pick probability
+/// `CompositeBSDF::prepare` derives from it: 33 floats (w(3), N(3), eta, U(3),
+/// xalpha, yalpha, exponent, sigma, ior(3), ext(3), refl_tint(3), refr_tint(3),
+/// albedo(3), pick) and 5 ints (id, refract, mode, backside, off).  The
+/// `off` is the closure node's arena offset, which fits in an int because it is
+/// relative to the ShadeBlock pool.
+static const int kClosureSlots      = 8;
+static const int kClosureSlotFloats = 33;
+static const int kClosureSlotInts   = 5;
+
 struct Vec3 {
     float x, y, z;
 };
@@ -468,6 +486,23 @@ struct FrameParams {
     long long wf_med_entry;
     long long wf_med_depth;
     long long wf_med_size;
+    /// The flattened closure components of the surface being shaded, one
+    /// `kClosureSlots`-long block per pixel, the device's stand-in for the
+    /// `CompositeBSDF` testrender builds (shading.h:319-437).
+    ///
+    /// They cannot live in a local array: a runtime index into private memory
+    /// is an `OpPtrAccessChain` on a *Function* pointer, which only exists with
+    /// `CapabilityVariablePointers`, and Intel's compiler aborts inside
+    /// `vkCreateComputePipelines` on any module carrying that capability (the
+    /// same reason `wf_stack` is here).  A computed index into this buffer is
+    /// the ordinary storage-buffer case, which clspv handles natively.
+    ///
+    ///   wf_ce_f  float[kClosureSlots * kClosureSlotFloats] per pixel
+    ///   wf_ce_i  int[kClosureSlots * kClosureSlotInts] per pixel
+    ///
+    /// See the CEF_*/CEI_* indices in vulkan_render.cpp for the field order.
+    long long wf_ce_f;
+    long long wf_ce_i;
 };
 
 /// Where FrameParams sits: the first bytes of the buffer, so the kernel can
