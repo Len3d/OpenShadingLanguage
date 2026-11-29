@@ -4175,6 +4175,10 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                         p0 = (alb0.x * w.x + alb0.y * w.y + alb0.z * w.z) / msum;
                         p1 = (alb1.x * w.x + alb1.y * w.y + alb1.z * w.z) / msum;
                     }
+                    // The masses the way prepare() computed them, kept before
+                    // the normalisation below: past rr_depth those raw values
+                    // are the pdfs CompositeBSDF::sample divides by.
+                    const float raw0 = p0, raw1 = p1;
                     float ptot = p0 + p1;
                     if (!(ptot > 0.0f))
                         break;  // nothing this BSDF can sample
@@ -4226,9 +4230,26 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                         cw       = 0.0f;
                         bsdf_pdf = 0.0f;
                     }
-                    wmulr = e.w.x * cw / prob;
-                    wmulg = e.w.y * cw / prob;
-                    wmulb = e.w.z * cw / prob;
+                    // CompositeBSDF::prepare (shading.h:343) stops normalising
+                    // the lobe masses once the path is past rr_depth -- the
+                    // host calls it with `absorb = b >= rr_depth` -- and
+                    // CompositeBSDF::sample then divides the lobe weight by
+                    // that *raw* mass (shading.h:385).  For a delta specular
+                    // lobe the raw mass is the lobe's own Fresnel term, so the
+                    // two cancel and the CPU carries on with the closure
+                    // weight alone.  Dividing by the normalised probability
+                    // instead costs one extra factor of F per bounce past
+                    // rr_depth, which is what left the mirror caustic darker
+                    // than the CPU's.
+                    float div = prob;
+                    if (b >= p->rr_depth && ptot <= 1.0f) {
+                        const float raw = pick ? raw1 : raw0;
+                        if (raw > 0.0f)
+                            div = raw;
+                    }
+                    wmulr = e.w.x * cw / div;
+                    wmulg = e.w.y * cw / div;
+                    wmulb = e.w.z * cw / div;
                 } else if (is_mirror) {
                     float cosNO = dot(n, wov);
                     wi          = sub(mul(n, 2.0f * cosNO), wov);
