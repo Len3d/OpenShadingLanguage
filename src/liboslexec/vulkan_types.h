@@ -66,10 +66,20 @@ static const unsigned kClosureSetMXC   = 1u << 7;  // MaterialX conductor
                                                    // (conductor_bsdf: GGX)
 static const unsigned kClosureSetMXD   = 1u << 8;  // MaterialX dielectric
                                                    // (dielectric_bsdf: GGX)
+static const unsigned kClosureSetMedium = 1u << 9;  // a volume: medium_vdf /
+                                                    // anisotropic_vdf, i.e. a
+                                                    // medium stack on the path
 // Every family, including the ones no instantiation is tagged for: a set with
 // no entry of its own resolves to the `_all` body, which is instantiated with
 // this value, so `if constexpr (CS & kClosureSetPhong)` is live there.
-static const unsigned kClosureSetAll   = 511u;
+static const unsigned kClosureSetAll   = 1023u;
+
+/// Medium stack sizing: `MediumStack::MaxEntries` (testrender/shading.h:711)
+/// and the float count of one `MediumParams` entry -- sigma_t(3), sigma_s(3),
+/// medium_g, refraction_ior, priority.  Both sides size the storage with these,
+/// so they live here rather than in the kernel.
+static const int kMediumMaxEntries = 8;
+static const int kMediumStride     = 9;
 
 struct Vec3 {
     float x, y, z;
@@ -436,6 +446,28 @@ struct FrameParams {
     /// read for `Ct != 0` (bsdf_dielectric_impl.h:266-276).
     float mx_dielec_bothfront[32 * 16 * 16];
     float mx_dielec_bothback[32 * 16 * 16];
+    /// The medium stack (testrender/shading.h:458-725), one per pixel -- a
+    /// wavefront path crosses one surface per wave, so the stack has to live in
+    /// the frame buffer instead of a local.  Layout, all `npix`-long arrays:
+    ///
+    ///   wf_med_pool   float[kMediumMaxEntries * kMediumStride] per pixel,
+    ///                 one `MediumParams` each: sigma_t(3), sigma_s(3), g,
+    ///                 refraction_ior, priority (see `kMediumStride`)
+    ///   wf_med_order  int[kMediumMaxEntries]: pool indices sorted by
+    ///                 descending priority (the CPU's `mediums[]`)
+    ///   wf_med_entry  int[kMediumMaxEntries]: LIFO order (its `entry_order[]`)
+    ///   wf_med_depth  int: stack depth (its `depth`)
+    ///   wf_med_size   int: high-water mark of the pool (its `pool_size`)
+    ///
+    /// The merged "current" parameters, the overlap cdf and the overlap indices
+    /// are *derived*: the kernel recomputes them from the five arrays above
+    /// every time it needs them, the way `compute_current_params()` does, so
+    /// there is nothing to keep consistent across a write and a read.
+    long long wf_med_pool;
+    long long wf_med_order;
+    long long wf_med_entry;
+    long long wf_med_depth;
+    long long wf_med_size;
 };
 
 /// Where FrameParams sits: the first bytes of the buffer, so the kernel can

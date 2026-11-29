@@ -1012,6 +1012,10 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                             case 17:  // dielectric_bsdf (MaterialX)
                                 cs |= osl_vk_abi::kClosureSetMXD;
                                 break;
+                            case 25:  // anisotropic_vdf (MaterialX volume)
+                            case 26:  // medium_vdf (MaterialX volume)
+                                cs |= osl_vk_abi::kClosureSetMedium;
+                                break;
                             case 9:   // reflection
                             case 10:  // fresnel reflection
                             case 11:  // refraction

@@ -2161,6 +2161,22 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     size_t wf_s_skip1  = take(npix * sizeof(int));
     size_t wf_vis_bg   = take(npix * sizeof(int));
     size_t wf_vis_l    = take(npix * sizeof(int));
+    /// The medium stack, one block per pixel: the entries themselves (a
+    /// `MediumParams` each -- sigma_t, sigma_s, medium_g, refraction_ior,
+    /// priority), the priority-sorted index list, the LIFO index list, and the
+    /// stack depth / pool high-water mark.  A wavefront path crosses one
+    /// boundary per wave, so the stack has to survive from the wave that enters
+    /// a medium to the one that leaves it; `osl_vk_wave_gen` clears it for each
+    /// new sample, so nothing here needs pre-zeroing.
+    size_t wf_med_pool
+        = take(npix * (size_t)kMediumMaxEntries * (size_t)kMediumStride
+               * sizeof(float));
+    size_t wf_med_order
+        = take(npix * (size_t)kMediumMaxEntries * sizeof(int));
+    size_t wf_med_entry
+        = take(npix * (size_t)kMediumMaxEntries * sizeof(int));
+    size_t wf_med_depth = take(npix * sizeof(int));
+    size_t wf_med_size  = take(npix * sizeof(int));
     // One bucket of pixel indices per material.  Each bucket is padded to a
     // whole workgroup because a dispatch always covers whole workgroups; the
     // device's bucket_tail pass fills the padding with the sentinel the
@@ -2422,6 +2438,11 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fp.wf_s_skip1        = (long long)wf_s_skip1;
     fp.wf_vis_bg         = (long long)wf_vis_bg;
     fp.wf_vis_l          = (long long)wf_vis_l;
+    fp.wf_med_pool       = (long long)wf_med_pool;
+    fp.wf_med_order      = (long long)wf_med_order;
+    fp.wf_med_entry      = (long long)wf_med_entry;
+    fp.wf_med_depth      = (long long)wf_med_depth;
+    fp.wf_med_size       = (long long)wf_med_size;
     fp.wf_bucket_index   = (long long)wf_bucket_index;
     fp.wf_mat_count      = (long long)wf_mat_count;
     fp.wf_dispatch_args  = (long long)wf_dispatch_args;

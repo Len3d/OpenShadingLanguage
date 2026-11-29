@@ -1613,6 +1613,12 @@ static const int MX_LAYER_ID_VK = 27;
 /// is skipped when the flattened closure list is built.
 static const int MX_MEDIUM_VDF_ID_VK = 26;
 
+/// `anisotropic_vdf`'s closure id (shading.h:54, MX_ANISOTROPIC_VDF_ID): the
+/// other volume closure, and unlike `medium_vdf` it always intersects
+/// (`priority = 0`, shading.cpp:1335), so it enters every medium stack it
+/// crosses.
+static const int MX_ANISOTROPIC_VDF_ID_VK = 25;
+
 /// `GGXDist` (microfacet_tools_decl.h:13-47): the anisotropic GGX slope
 /// distribution, built from MaterialX's raw x/y roughness the way
 /// `ConductorLobe` builds it (bsdf_conductor_impl.h:89-107) -- re-derive the
@@ -2602,6 +2608,575 @@ inline Vec3 layer_alpha_vk (VK_GLOBAL ShaderGlobals* sg,
 }
 
 
+inline VK_GLOBAL float*
+wf_fp(GlobalPtr base, long long off)
+{
+    return (VK_GLOBAL float*)(base + off);
+}
+
+inline VK_GLOBAL int*
+wf_ip(GlobalPtr base, long long off)
+{
+    return (VK_GLOBAL int*)(base + off);
+}
+
+inline VK_GLOBAL const int*
+wf_icp(GlobalPtr base, long long off)
+{
+    return (VK_GLOBAL const int*)(base + off);
+}
+
+
+// ---------------------------------------------------------------------------
+// Medium stack (testrender/shading.h:439-725)
+//
+// `medium_vdf` and `anisotropic_vdf` turn a surface boundary into a *volume*
+// boundary: a ray that transmits into a sphere starts an attenuation region
+// that lasts until it leaves again.  The region carries a `priority`, and that
+// priority decides -- against the mediums already on the path -- whether a
+// further boundary is a real intersection or a "false" one, which the CPU
+// replaces wholesale with a `Transparent` lobe (shading.cpp:1582-1609).  A ray
+// can cross many boundaries between two bounces of the wavefront, so none of
+// this can be decided at one surface: the stack travels with the path.
+//
+// It therefore lives in the frame buffer, one block per pixel (the layout and
+// the sizing are in vulkan_types.h), and every wave that crosses a boundary
+// reads it, updates it and writes it back.  Two pieces of the CPU state are
+// deliberately *not* stored -- the merged "current" parameters and the overlap
+// cdf/indices.  Both are pure functions of the entries
+// (`compute_current_params`, shading.h:473-519), so the kernel recomputes them
+// from the pool whenever it needs them and there is no derived state that could
+// fall out of step with the stack.
+// ---------------------------------------------------------------------------
+
+static const unsigned CS_MED = osl_vk_abi::kClosureSetMedium;
+
+/// `MediumParams` (testrender/shading.h:439-456).  `refraction_ior` rides
+/// along for completeness: on this CPU path it is written (`shading.cpp:1387`)
+/// but never read -- `integrate` only looks at sigma_t / sigma_s / medium_g --
+/// so the kernel never consumes it either.
+struct MedParamsVK {
+    Vec3 sigma_t;  ///< extinction coefficient
+    Vec3 sigma_s;  ///< scattering coefficient, clamped to sigma_t
+    float g;       ///< medium_g, the HenyeyGreenstein anisotropy
+    float ior;     ///< refraction_ior
+    int priority;
+};
+
+inline VK_GLOBAL float*
+med_pool (VK_GLOBAL const FrameParams* fp, GlobalPtr base, unsigned pix)
+{
+    return wf_fp (base, fp->wf_med_pool)
+           + (unsigned long long)pix
+                 * (unsigned long long)(kMediumMaxEntries * kMediumStride);
+}
+
+inline VK_GLOBAL int*
+med_order (VK_GLOBAL const FrameParams* fp, GlobalPtr base, unsigned pix)
+{
+    return wf_ip (base, fp->wf_med_order)
+           + (unsigned long long)pix * (unsigned long long)kMediumMaxEntries;
+}
+
+inline VK_GLOBAL int*
+med_lifo (VK_GLOBAL const FrameParams* fp, GlobalPtr base, unsigned pix)
+{
+    return wf_ip (base, fp->wf_med_entry)
+           + (unsigned long long)pix * (unsigned long long)kMediumMaxEntries;
+}
+
+/// One entry out of the pool.  Scalar reads, one at a time: the kernel reads
+/// through `VK_GLOBAL const float*`, and a struct copy would bind a generic
+/// pointer to a private temporary instead.
+inline void
+med_entry_load (VK_GLOBAL const float* e, MedParamsVK& m)
+{
+    m.sigma_t  = mk (e[0], e[1], e[2]);
+    m.sigma_s  = mk (e[3], e[4], e[5]);
+    m.g        = e[6];
+    m.ior      = e[7];
+    m.priority = (int)e[8];
+}
+
+inline void
+med_entry_store (VK_GLOBAL float* e, const MedParamsVK& m)
+{
+    e[0] = m.sigma_t.x;
+    e[1] = m.sigma_t.y;
+    e[2] = m.sigma_t.z;
+    e[3] = m.sigma_s.x;
+    e[4] = m.sigma_s.y;
+    e[5] = m.sigma_s.z;
+    e[6] = m.g;
+    e[7] = m.ior;
+    // The CPU's priorities are the small integers `medium_vdf` is given, so a
+    // float carries them exactly and keeps the pool one array of one type.
+    e[8] = (float)m.priority;
+}
+
+/// `MediumParams::is_vaccum()` (shading.h:447-450).
+inline bool
+med_is_vacuum (const Vec3& sigma_t)
+{
+    return sigma_t.x <= 0.0f && sigma_t.y <= 0.0f && sigma_t.z <= 0.0f;
+}
+
+/// `MediumStack::compute_current_params()` (shading.h:473-519): merge the
+/// entries that share the top entry's priority, clamp sigma_s, and report the
+/// merged parameters.  The overlap cdf and its index list are derived from the
+/// same walk by the caller that needs them.
+inline void
+med_current (VK_GLOBAL const FrameParams* fp, GlobalPtr base, unsigned pix,
+             int depth, MedParamsVK& cur)
+{
+    cur.sigma_t  = mk (0.0f, 0.0f, 0.0f);
+    cur.sigma_s  = mk (0.0f, 0.0f, 0.0f);
+    cur.g        = 0.0f;
+    cur.ior      = 1.0f;
+    cur.priority = 0;
+    VK_GLOBAL const float* pool = med_pool (fp, base, pix);
+    VK_GLOBAL const int* order  = med_order (fp, base, pix);
+    for (int i = 0; i < depth; ++i) {
+        MedParamsVK e;
+        med_entry_load (pool + order[i] * kMediumStride, e);
+        if (i == 0)
+            cur.priority = e.priority;  // the merged parameters take its priority
+        if (e.priority != cur.priority)
+            continue;
+        cur.sigma_t = add (cur.sigma_t, e.sigma_t);
+        cur.sigma_s = add (cur.sigma_s, e.sigma_s);
+    }
+    // "clamp sigma_s to be less than sigma_t" (shading.h:512-516).
+    cur.sigma_s = mk (bminf (cur.sigma_s.x, cur.sigma_t.x),
+                      bminf (cur.sigma_s.y, cur.sigma_t.y),
+                      bminf (cur.sigma_s.z, cur.sigma_t.z));
+}
+
+/// `MediumStack::add_medium` (shading.h:618-647): append to the pool, insert
+/// into the priority-sorted list, and remember the LIFO order.
+inline int
+med_add (VK_GLOBAL const FrameParams* fp, GlobalPtr base, unsigned pix,
+         const MedParamsVK& m)
+{
+    VK_GLOBAL int* dep = wf_ip (base, fp->wf_med_depth) + pix;
+    VK_GLOBAL int* psz = wf_ip (base, fp->wf_med_size) + pix;
+    const int depth    = *dep;
+    const int pool_size = *psz;
+    if (depth >= kMediumMaxEntries || pool_size >= kMediumMaxEntries)
+        return 0;  // full: the CPU drops the entry (add_medium returns false)
+
+    VK_GLOBAL float* pool = med_pool (fp, base, pix);
+    med_entry_store (pool + pool_size * kMediumStride, m);
+
+    VK_GLOBAL int* order = med_order (fp, base, pix);
+    VK_GLOBAL int* lifo  = med_lifo (fp, base, pix);
+    // Insertion point: the first entry with a *lower* priority than the new
+    // one, so the list stays sorted by descending priority.
+    int insert_pos = depth;
+    for (int i = 0; i < depth; ++i) {
+        if (m.priority > (int)pool[order[i] * kMediumStride + 8]) {
+            insert_pos = i;
+            break;
+        }
+    }
+    for (int j = depth; j > insert_pos; --j)
+        order[j] = order[j - 1];
+    order[insert_pos] = pool_size;
+    lifo[depth]       = pool_size;
+    *dep              = depth + 1;
+    *psz              = pool_size + 1;
+    return 1;
+}
+
+/// `MediumStack::pop_medium` (shading.h:649-679): take the most recently added
+/// entry out of the sorted list and reclaim its pool slot when it was the last
+/// one allocated.
+inline void
+med_pop (VK_GLOBAL const FrameParams* fp, GlobalPtr base, unsigned pix)
+{
+    VK_GLOBAL int* dep = wf_ip (base, fp->wf_med_depth) + pix;
+    VK_GLOBAL int* psz = wf_ip (base, fp->wf_med_size) + pix;
+    const int depth    = *dep;
+    if (depth <= 0)
+        return;
+    const int new_depth     = depth - 1;
+    const int pool_size     = *psz;
+    VK_GLOBAL int* order    = med_order (fp, base, pix);
+    VK_GLOBAL int* lifo     = med_lifo (fp, base, pix);
+    const int pulled        = lifo[new_depth];
+    int sorted_index        = -1;
+    for (int i = 0; i < new_depth; ++i) {
+        if (order[i] == pulled) {
+            sorted_index = i;
+            break;
+        }
+    }
+    *dep = new_depth;
+    if (sorted_index < 0)
+        return;  // "shouldn't happen", and the CPU returns after `depth--` too
+    for (int j = sorted_index; j < new_depth; ++j)
+        order[j] = order[j + 1];
+    if (pulled == pool_size - 1)
+        *psz = pool_size - 1;
+}
+
+/// `MediumStack::false_intersection_with` (shading.h:681-698): is the boundary
+/// that declares `entrant` a false one against the medium on top of the stack?
+inline bool
+med_false_intersection (VK_GLOBAL const FrameParams* fp, GlobalPtr base,
+                        unsigned pix, const MedParamsVK& entrant)
+{
+    const int depth = wf_icp (base, fp->wf_med_depth)[pix];
+    if (depth <= 0)
+        return false;
+    MedParamsVK cur;
+    med_entry_load (med_pool (fp, base, pix)
+                        + med_order (fp, base, pix)[0] * kMediumStride,
+                    cur);
+    // "special priority (0) will always record an intersection"
+    if (entrant.priority == 0 && cur.priority == 0)
+        return false;
+    if (entrant.priority == cur.priority)
+        return true;
+    return entrant.priority > cur.priority;
+}
+
+/// `MediumStack::transmittance` (shading.h:700-705): Beer-Lambert.
+inline Vec3
+med_transmittance (const Vec3& sigma_t, float distance)
+{
+    return mk (__builtin_expf (-sigma_t.x * distance),
+               __builtin_expf (-sigma_t.y * distance),
+               __builtin_expf (-sigma_t.z * distance));
+}
+
+/// `VolumeLobe::phase_func` for a single HenyeyGreenstein lobe
+/// (BSDL/SPI/bsdf_volume_impl.h:36-52).  With `g1 == g2 == g` the blend that
+/// `MediumParams::sample_phase_func` builds (shading.cpp:1190) is irrelevant,
+/// and the function doubles as the pdf, which is exact for HG.
+inline float
+med_phase_func (float costheta, float g)
+{
+    if (g == 0.0f)
+        return 0.25f * 0.31830988618379067154f;  // 1/(4 pi)
+    const float num = 0.25f * 0.31830988618379067154f * (1.0f - g * g);
+    const float den = 1.0f + g * g + 2.0f * g * costheta;
+    if (!(den > 0.0f))
+        return 0.0f;  // the CPU asserts here; a zero pdf ends the path instead
+    return num / __builtin_sqrtf (den * den * den);
+}
+
+/// `HenyeyGreenstein::sample` (shading.cpp:1171-1193): `sample_phase`'s draw,
+/// then the move back into world space through the lobe's frame.
+///
+/// `wo` is the argument the CPU hands `sample_phase_func`, i.e. `-direction`:
+/// the lobe builds its frame from `-wo` (`VolumeLobe(lobe, -wo, ...)`,
+/// BSDL/SPI/bsdf_volume_decl.h:29), so the frame's z axis is the direction the
+/// ray travels in, and the sampled `cosTheta` is measured against it.  The pdf
+/// is `phase_func(-cosTheta)` because `eval_impl` reads `-wi.z` in that frame
+/// (bsdf_volume_impl.h:20) -- the same value, negated.
+inline void
+med_phase_sample (float g, const Vec3& wo, float rx, float ry, Vec3& wi,
+                  float& pdf)
+{
+    // `Frame(Z)`'s ortho_build (BSDL/tools.h:462-475, Duff et al.).
+    const Vec3 Z  = mul (wo, -1.0f);
+    const float s = __builtin_copysignf (1.0f, Z.z);
+    const float a = -1.0f / (s + Z.z);
+    const float b = Z.x * Z.y * a;
+    const Vec3 X  = mk (1.0f + s * Z.x * Z.x * a, s * b, -s * Z.x);
+    const Vec3 Y  = mk (b, s + Z.y * Z.y * a, -Z.y);
+
+    g = vk_clampf (g, -0.99f, 0.99f);  // VolumeLobe's ctor clamps both lobes
+    float cosTheta;
+    if (__builtin_fabsf (g) < 1e-3f) {
+        cosTheta = 1.0f - 2.0f * rx;  // isotropic: uniform in cos
+    } else {
+        const float k = (1.0f - g * g) / (1.0f - g + 2.0f * g * rx);
+        cosTheta      = (1.0f + g * g - k * k) / (2.0f * g);
+    }
+    const float sinTheta
+        = __builtin_sqrtf (bmaxf (0.0f, 1.0f - cosTheta * cosTheta));
+    const float phi    = 2.0f * ry;
+    const float cosPhi = __builtin_cosf (phi * 3.14159265358979323846f);
+    const float sinPhi = __builtin_sinf (phi * 3.14159265358979323846f);
+    wi = add (add (mul (X, sinTheta * cosPhi), mul (Y, sinTheta * sinPhi)),
+              mul (Z, cosTheta));
+    pdf = med_phase_func (vk_clampf (-cosTheta, -1.0f, 1.0f), g);
+}
+
+/// `MediumStack::integrate` (testrender/shading.h:521-616).
+///
+/// Returns 1 when the sample scattered inside the medium: `ray.origin` has
+/// been moved to the scattering point and `ray.direction` replaced by the
+/// phase function's draw, with `bsdf_pdf` updated, and the caller must *not*
+/// shade the surface it was heading for.  The CPU only `continue`s the path
+/// loop there, so `prev_id`, the spread and the roughness carry over untouched.
+/// Returns 0 otherwise, having folded the segment's transmittance into `w`;
+/// the surface is then shaded with the attenuated weight, as the CPU does.
+///
+/// It draws from `sampler` exactly where the CPU does -- the transmittance
+/// draw and the phase draw come *before* the bounce's own draw -- so the two
+/// samplers stay in step when a medium is present.
+inline int
+med_integrate (VK_GLOBAL const FrameParams* fp, GlobalPtr base, unsigned pix,
+               Ray& ray, float hit_t, Sampler& sampler, Vec3& w,
+               float& bsdf_pdf)
+{
+    const int depth = wf_icp (base, fp->wf_med_depth)[pix];
+    if (depth <= 0)
+        return 0;
+
+    MedParamsVK cur;
+    med_current (fp, base, pix, depth, cur);
+    if (med_is_vacuum (cur.sigma_t))
+        return 0;  // nothing to integrate: the CPU returns before drawing
+
+    // The channels compete for the sample by `path_weight * sigma_s / sigma_t`,
+    // normalised into a cdf (`channel_weights`, shading.h:533-549).
+    float cw0 = w.x * cur.sigma_s.x / cur.sigma_t.x;
+    float cw1 = w.y * cur.sigma_s.y / cur.sigma_t.y;
+    float cw2 = w.z * cur.sigma_s.z / cur.sigma_t.z;
+    const float total = cw0 + cw1 + cw2;
+    if (total <= 0.0f) {
+        // Pure absorption: apply the transmittance to the surface and carry on.
+        w = mulv (w, med_transmittance (cur.sigma_t, hit_t));
+        return 0;
+    }
+    const float inv_total = 1.0f / total;
+    cw0 *= inv_total;
+    cw1 *= inv_total;
+    cw2 *= inv_total;
+
+    // One draw picks the channel (rand.y), the distance (rand.x) and the
+    // overlapping medium that scattered (rand.z) -- the CPU's unusual but
+    // deliberate assignment of the three coordinates.
+    Vec3 rand = sampler.get();
+
+    int channel = 2;
+    if (rand.y < cw0)
+        channel = 0;
+    else if (rand.y < cw0 + cw1)
+        channel = 1;
+    const float sigma_t_channel = channel == 0   ? cur.sigma_t.x
+                                  : channel == 1 ? cur.sigma_t.y
+                                                 : cur.sigma_t.z;
+    const float t_volume = -__builtin_logf (1.0f - rand.x) / sigma_t_channel;
+
+    const int scatter = t_volume < hit_t ? 1 : 0;
+    const float t     = scatter ? t_volume : hit_t;
+    const Vec3 tr     = med_transmittance (cur.sigma_t, t);
+    // `density = scatter ? sigma_t * tr : tr`, then its dot with the channel
+    // weights is the pdf of the (channel, distance) pair.
+    const Vec3 density = scatter ? mulv (cur.sigma_t, tr) : tr;
+    const float pdf = density.x * cw0 + density.y * cw1 + density.z * cw2;
+    if (!(pdf > 0.0f))
+        return 0;
+
+    if (scatter) {
+        w = mulv (w, mk (tr.x * cur.sigma_s.x / pdf, tr.y * cur.sigma_s.y / pdf,
+                         tr.z * cur.sigma_s.z / pdf));
+    } else {
+        w = mulv (w, mk (tr.x / pdf, tr.y / pdf, tr.z / pdf));
+        return 0;
+    }
+    ray.origin = add (ray.origin, mul (ray.direction, t_volume));
+
+    // Which of the overlapping mediums scattered: the CPU walks the cdf of
+    // their mean sigma_s and stops at the first entry that holds `rand.z`, so
+    // the last overlap is the fallback.  The cdf is rebuilt here from the pool
+    // rather than stored (`compute_current_params`, shading.h:494-510).
+    VK_GLOBAL const float* pool = med_pool (fp, base, pix);
+    VK_GLOBAL const int* order  = med_order (fp, base, pix);
+    int nov                     = 0;
+    float cdf_total             = 0.0f;
+    for (int i = 0; i < depth; ++i) {
+        VK_GLOBAL const float* e = pool + order[i] * kMediumStride;
+        if ((int)e[8] != cur.priority)
+            continue;
+        cdf_total += (e[3] + e[4] + e[5]) / 3.0f;
+        ++nov;
+    }
+    const int normalise = (nov > 1 && cdf_total > 0.0f) ? 1 : 0;
+    int chosen          = -1;
+    int last            = -1;
+    int k               = 0;
+    float cdf_i         = 0.0f;
+    for (int i = 0; i < depth; ++i) {
+        VK_GLOBAL const float* e = pool + order[i] * kMediumStride;
+        if ((int)e[8] != cur.priority)
+            continue;
+        const int ep      = order[i];
+        cdf_i += (e[3] + e[4] + e[5]) / 3.0f;
+        last = ep;
+        if (k < nov - 1) {  // the CPU stops one short: the last is the fallback
+            const float ci = normalise ? cdf_i / cdf_total : cdf_i;
+            if (chosen < 0 && rand.z < ci)
+                chosen = ep;
+        }
+        ++k;
+    }
+    if (chosen < 0)
+        chosen = last;
+
+    Vec3 rand_phase = sampler.get();
+    MedParamsVK me;
+    med_entry_load (pool + chosen * kMediumStride, me);
+    Vec3 phase_wi;
+    float phase_pdf = 0.0f;
+    med_phase_sample (me.g, mul (ray.direction, -1.0f), rand_phase.x,
+                      rand_phase.y, phase_wi, phase_pdf);
+    if (!(phase_pdf > 0.0f))
+        return 0;
+    // `path_weight *= phase_sample.weight` is a no-op: the HG lobe's weight is
+    // `Power::UNIT()` (bsdf_volume_impl.h:22).
+    ray.direction = phase_wi;
+    bsdf_pdf      = phase_pdf;
+    return 1;
+}
+
+/// `process_medium_closure` (testrender/shading.cpp:1286-1394), for the medium
+/// a surface boundary declares.  The CPU walks the whole closure tree and keeps
+/// the *last* medium it meets (each one overwrites `result.medium_data`), so
+/// the walk below does the same.  Only a medium closure touches
+/// `medium_data`: everything else leaves it a vacuum with priority 0, which is
+/// what `ShadingResult` starts as (shading.h:727-735).
+inline void
+med_data_vk (VK_GLOBAL ShaderGlobals* sg, VK_GLOBAL const FrameParams* fp,
+             long long root, const Vec3& wo, float path_rough,
+             MedParamsVK& out)
+{
+    out.sigma_t  = mk (0.0f, 0.0f, 0.0f);
+    out.sigma_s  = mk (0.0f, 0.0f, 0.0f);
+    out.g        = 0.0f;
+    out.ior      = 1.0f;
+    out.priority = 0;
+    if (root < 0)
+        return;
+
+    long long off0 = 0, off1 = 0;
+    Vec3 w0, w1;
+    int sp        = 0;
+    long long cur = root;
+    Vec3 branch   = mk (1.0f, 1.0f, 1.0f);
+
+    for (;;) {
+        if (cur >= 0) {
+            GlobalCPtr node = (GlobalCPtr)sg + kOffPoolClosure + cur;
+            const int id    = *(VK_GLOBAL const int*)node;
+            if (id == -2) {  // ADD: both branches carry the running weight
+                if (sp == 0) {
+                    off0 = *(VK_GLOBAL const long long*)(node + 16);
+                    w0   = branch;
+                } else if (sp == 1) {
+                    off1 = *(VK_GLOBAL const long long*)(node + 16);
+                    w1   = branch;
+                }
+                if (sp < 2)
+                    ++sp;
+                cur = *(VK_GLOBAL const long long*)(node + 8);
+                continue;
+            }
+            if (id == -1) {  // MUL
+                branch = mulv (branch, load_vec ((GlobalCVec3)(node + 4)));
+                cur    = *(VK_GLOBAL const long long*)(node + 16);
+                continue;
+            }
+            if (id == MX_LAYER_ID_VK) {
+                // `layer(top, base)`: `top` takes the layer's weight, `base`
+                // what the top leaves of it (shading.cpp:1314-1326).
+                const Vec3 lw    = mulv (branch, load_vec ((GlobalCVec3)(node + 4)));
+                const Vec3 alpha = layer_alpha_vk (
+                    sg, fp, *(VK_GLOBAL const long long*)(node + 16), wo,
+                    path_rough);
+                const Vec3 basew = mulv (lw, mk (1.0f - alpha.x, 1.0f - alpha.y,
+                                                 1.0f - alpha.z));
+                if (sp == 0) {
+                    off0 = *(VK_GLOBAL const long long*)(node + 24);
+                    w0   = basew;
+                } else if (sp == 1) {
+                    off1 = *(VK_GLOBAL const long long*)(node + 24);
+                    w1   = basew;
+                }
+                if (sp < 2)
+                    ++sp;
+                cur    = *(VK_GLOBAL const long long*)(node + 16);
+                branch = lw;
+                continue;
+            }
+            // A leaf.  Its component weight is folded in by the walk, exactly
+            // as `process_medium_closure` does (`cw = weight * comp->w`).
+            const Vec3 bw = mulv (branch, load_vec ((GlobalCVec3)(node + 4)));
+            if (id == MX_MEDIUM_VDF_ID_VK) {
+                // MxMediumVdfParams { Color3 albedo; float transmission_depth;
+                // Color3 transmission_color; float anisotropy; float ior;
+                // int priority; ustringhash label; } -- 16 bytes of component
+                // header, then the parameters at their natural offsets.
+                const Vec3 albedo  = load_vec ((GlobalCVec3)(node + 16));
+                const float tdepth = *(VK_GLOBAL const float*)(node + 28);
+                const Vec3 tcolor  = load_vec ((GlobalCVec3)(node + 32));
+                const float aniso  = *(VK_GLOBAL const float*)(node + 44);
+                const float ior    = *(VK_GLOBAL const float*)(node + 48);
+                const int prio     = *(VK_GLOBAL const int*)(node + 52);
+                // A medium with black albedo *and* black transmission is a
+                // vacuum that only carries the IOR for dielectric surfaces
+                // (shading.cpp:1354-1362).
+                if (albedo.x == 0.0f && albedo.y == 0.0f && albedo.z == 0.0f
+                    && tcolor.x == 0.0f && tcolor.y == 0.0f
+                    && tcolor.z == 0.0f) {
+                    out.sigma_t = mk (0.0f, 0.0f, 0.0f);
+                    out.sigma_s = mk (0.0f, 0.0f, 0.0f);
+                } else {
+                    const float eps = 1e-10f;
+                    out.sigma_t = mk (-__builtin_logf (bmaxf (tcolor.x, eps)),
+                                      -__builtin_logf (bmaxf (tcolor.y, eps)),
+                                      -__builtin_logf (bmaxf (tcolor.z, eps)));
+                    // `sigma_t *= cw / transmission_depth`, componentwise.
+                    out.sigma_t = mk (out.sigma_t.x * bw.x / tdepth,
+                                      out.sigma_t.y * bw.y / tdepth,
+                                      out.sigma_t.z * bw.z / tdepth);
+                    out.sigma_s = mk (albedo.x * out.sigma_t.x,
+                                      albedo.y * out.sigma_t.y,
+                                      albedo.z * out.sigma_t.z);
+                    out.sigma_s = mk (bminf (out.sigma_s.x, out.sigma_t.x),
+                                      bminf (out.sigma_s.y, out.sigma_t.y),
+                                      bminf (out.sigma_s.z, out.sigma_t.z));
+                }
+                out.g        = aniso;
+                out.ior      = sg->backfacing ? 1.0f / ior : ior;
+                out.priority = prio;
+            } else if (id == MX_ANISOTROPIC_VDF_ID_VK) {
+                // MxAnisotropicVdfParams { Color3 albedo; Color3 extinction;
+                // float anisotropy; ustringhash label; } (shading.h:192-198).
+                const Vec3 albedo = load_vec ((GlobalCVec3)(node + 16));
+                const Vec3 ext    = load_vec ((GlobalCVec3)(node + 28));
+                const float aniso = *(VK_GLOBAL const float*)(node + 40);
+                out.sigma_t       = mulv (bw, ext);
+                out.sigma_s       = mk (albedo.x * out.sigma_t.x,
+                                        albedo.y * out.sigma_t.y,
+                                        albedo.z * out.sigma_t.z);
+                out.sigma_s       = mk (bminf (out.sigma_s.x, out.sigma_t.x),
+                                        bminf (out.sigma_s.y, out.sigma_t.y),
+                                        bminf (out.sigma_s.z, out.sigma_t.z));
+                out.g        = aniso;
+                out.priority = 0;  // "always intersect" (shading.cpp:1335)
+            }
+            cur = -1;
+        }
+        if (sp == 0)
+            break;
+        --sp;
+        if (sp == 0) {
+            cur    = off0;
+            branch = w0;
+        } else {
+            cur    = off1;
+            branch = w1;
+        }
+    }
+}
+
+
 /// Flatten `Ci` into at most two components.
 ///
 /// Two is enough for the closures a render-* material produces: matte and Ward
@@ -2623,7 +3198,8 @@ inline __attribute__((always_inline)) int
 collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
                          VK_GLOBAL const FrameParams* fp, long long root,
                          const Vec3& wo, ClosureEntryVK& first,
-                         ClosureEntryVK& second, float path_rough)
+                         ClosureEntryVK& second, float path_rough,
+                         int falsesect)
 {
     if (root < 0)
         return 0;
@@ -2704,10 +3280,20 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
                 cur = -1;
                 continue;
             }
+            // A boundary the medium stack declares a *false* intersection has
+            // its whole BSDF replaced by a `Transparent` lobe on the CPU
+            // (shading.cpp:1592-1609: `if (medium_stack.false_intersection_with
+            // (result.medium_data)) add_bsdf<Transparent>(cw)`).  Nothing of the
+            // dielectric survives it -- not the reflection, not the refraction
+            // -- the ray simply passes through the surface, which is what makes
+            // the nested spheres of the glass scenes caustic differently.
+            const int leaf = (falsesect && id == MX_DIELECTRIC_ID_VK)
+                                 ? TRANSPARENT_ID_VK
+                                 : id;
             if (n == 0) {
-                fill_closure_entry (first, id, cur, bw, node, backside);
+                fill_closure_entry (first, leaf, cur, bw, node, backside);
             } else {
-                fill_closure_entry (second, id, cur, bw, node, backside);
+                fill_closure_entry (second, leaf, cur, bw, node, backside);
             }
             ++n;
             // Both slots are filled: nothing the rest of the tree holds can
@@ -3490,28 +4076,10 @@ struct WaveRay {
     int active;                 ///< 0 once the path died
 };
 
-inline VK_GLOBAL float*
-wf_fp(GlobalPtr base, long long off)
-{
-    return (VK_GLOBAL float*)(base + off);
-}
-
 inline VK_GLOBAL const float*
 wf_fcp(GlobalPtr base, long long off)
 {
     return (VK_GLOBAL const float*)(base + off);
-}
-
-inline VK_GLOBAL int*
-wf_ip(GlobalPtr base, long long off)
-{
-    return (VK_GLOBAL int*)(base + off);
-}
-
-inline VK_GLOBAL const int*
-wf_icp(GlobalPtr base, long long off)
-{
-    return (VK_GLOBAL const int*)(base + off);
 }
 
 inline void
@@ -3672,6 +4240,11 @@ extern "C" void osl_vk_wave_gen(GlobalPtr base)
     // No NEE shadow ray is outstanding when a sample starts.
     wf_ip(base, p->wf_nee_pending)[gid] = 0;
 
+    // A sample starts outside every medium: the medium stack is per path, and
+    // this pixel's block is about to be reused by a new one.
+    wf_ip(base, p->wf_med_depth)[gid] = 0;
+    wf_ip(base, p->wf_med_size)[gid]  = 0;
+
     // Accumulation target for this sample: the host sums one image per sample,
     // exactly as it did for the megakernel.
     VK_GLOBAL float* out = wf_fp(base, p->out_offset);
@@ -3788,6 +4361,7 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
     constexpr bool HAS_ON    = (CS & CS_ON) != 0;
     constexpr bool HAS_MXC   = (CS & CS_MXC) != 0;
     constexpr bool HAS_MXD   = (CS & CS_MXD) != 0;
+    constexpr bool HAS_MED   = (CS & CS_MED) != 0;
 
     VK_GLOBAL const FrameParams* p
         = (VK_GLOBAL const FrameParams*)(base + kFrameParamsOffset);
@@ -3950,6 +4524,36 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
         fill_globals(sg, scene, p, ray, hit,
                      (VK_GLOBAL const unsigned char*)base);
 
+        // ---- volumetric integration along this segment -------------------
+        // `MediumStack::integrate` (shading.h:521-616) runs *before* the surface
+        // is shaded, and draws from the sampler before the bounce's own draw --
+        // exactly where the CPU calls it (simpleraytracer.cpp:1048, ahead of
+        // process_closure and of the `s = sampler.get()` at :1132).
+        if constexpr (HAS_MED) {
+            if (med_integrate(p, base, pix, ray, hit.t, sampler, w, bsdf_pdf)) {
+                // The sample scattered: the CPU `continue`s the path loop
+                // without shading the surface and without gathering radiance,
+                // so only the path state moves.  The surface it was heading for
+                // stays `prev`, and the roughness and the spread carry over
+                // untouched, because a scattering event is not a surface
+                // interaction.
+                r.org    = ray.origin;
+                r.dir    = ray.direction;
+                r.radius = ray.radius;
+                r.spread = ray.spread;
+                r.depth  = b + 1;
+                r.bpdf   = bsdf_pdf;
+                r.thr_r  = w.x;
+                r.thr_g  = w.y;
+                r.thr_b  = w.z;
+                r.seed   = sampler.seed;
+                r.sindex = sampler.index;
+                r.active = (w.x > 0.0f || w.y > 0.0f || w.z > 0.0f) ? 1 : 0;
+                wave_ray_store(p, base, pix, r);
+                return;
+            }
+        }
+
         const int shaderID = tri_shader[hit.id];
         if (shaderID >= 0) {
             // Which kind of ray produced this hit, as `raytype("...")` sees it.
@@ -4000,6 +4604,23 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             int has_mxd = 0;
             WardVK wardp;
             long long ci = *(GlobalI64)((GlobalPtr)sg + kOffCi);
+            // The medium this boundary declares, and whether the stack already
+            // holds one of the same priority -- a "false intersection"
+            // (process_medium_closure and false_intersection_with,
+            // shading.cpp:1286-1394, shading.h:681-698).  `medium_data` starts
+            // as a vacuum with priority 0, which is what every surface without
+            // a medium closure keeps (ShadingResult, shading.h:727-735).
+            MedParamsVK md;
+            md.sigma_t  = mk(0.0f, 0.0f, 0.0f);
+            md.sigma_s  = mk(0.0f, 0.0f, 0.0f);
+            md.g        = 0.0f;
+            md.ior      = 1.0f;
+            md.priority = 0;
+            int falsesect = 0;
+            if constexpr (HAS_MED) {
+                med_data_vk(sg, p, ci, mul(ray.direction, -1.0f), r.rough, md);
+                falsesect = med_false_intersection(p, base, pix, md) ? 1 : 0;
+            }
             // Flatten ADD/MUL: glass is `Ks*reflection(N,eta) +
             // Cs*refraction(N,eta)`, i.e. two components.
             //
@@ -4021,7 +4642,8 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             ce[1].off = 0;
             int ncomp   = collect_closure_entries(sg, p, ci,
                                                   mul (ray.direction, -1.0f),
-                                                  ce[0], ce[1], r.rough);
+                                                  ce[0], ce[1], r.rough,
+                                                  falsesect);
             Vec3 alb0   = mk(0.0f, 0.0f, 0.0f);
             Vec3 alb1   = mk(0.0f, 0.0f, 0.0f);
             if (ncomp > 0) {
@@ -4448,7 +5070,18 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                     const ClosureEntryVK& e = ce[pick];
                     Vec3 sw                 = mk(0.0f, 0.0f, 0.0f);
                     float spdf              = 0.0f;
-                    if (e.id == MICROFACET_ID_VK) {
+                    if (e.id == TRANSPARENT_ID_VK) {
+                        // A Transparent lobe has exactly one direction -- the
+                        // incident one, straight through -- a throughput of one
+                        // and an infinite pdf, so the balance heuristic below
+                        // hands the sample entirely to it (its eval is zero,
+                        // shading.cpp:1055-1070).  The medium stack also
+                        // produces this lobe, replacing a dielectric that lost
+                        // the priority test.
+                        wi   = mul(wov, -1.0f);
+                        sw   = mk(1.0f, 1.0f, 1.0f);
+                        spdf = inf();
+                    } else if (e.id == MICROFACET_ID_VK) {
                         float lw = 0.0f;
                         mf_sample_vk(e, wov, u1, s3.y, s3.z, wi, lw, spdf);
                         sw = mk(lw, lw, lw);
@@ -4607,6 +5240,22 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                                            ab * sweight));
                     } else {
                         w = mulv(w, mk(ar * sweight, ag * sweight, ab * sweight));
+                    }
+                }
+                // ---- medium bookkeeping across the boundary ----------------
+                // `transmitted = sg.Ng.dot(p.wi) < 0` (simpleraytracer.cpp:1230):
+                // a direction under the geometric normal goes *through* the
+                // surface.  A front-facing boundary then enters the medium it
+                // declares and a back-facing one leaves it, which is how the
+                // stack of a path that travels in and out of several nested
+                // spheres stays balanced.
+                if constexpr (HAS_MED) {
+                    const Vec3 ng = load_vec(&sg->Ng);
+                    if (dot(ng, wi) < 0.0f) {
+                        if (!sg->backfacing)
+                            med_add(p, base, pix, md);
+                        else
+                            med_pop(p, base, pix);
                     }
                 }
                 r.org    = P;
