@@ -4925,9 +4925,11 @@ inline void fill_globals(VK_GLOBAL ShaderGlobals* sg, const SceneView& s,
 static const long long kOffRenderstate = 216;
 static const long long kOffCi          = 288;
 static const long long kOffPool        = 320;
-// Where the host puts the texture table inside the storage buffer; must match
-// kTextureTableOffset in src/testrender/vulkan_shading.cpp.
-static const long long kTexTableOffsetVK = 64 * 1024;
+// Where the host puts the texture table inside the storage buffer; the same
+// `osl_vk_abi::kTexTableOffset` the host and osl_texture() use.  It parks in the
+// second word of the closure pool head (the first word is this block's own
+// absolute offset), and FrameParams carries the authoritative copy.
+static const long long kTexTableOffsetVK = (long long)osl_vk_abi::kTexTableOffset;
 
 /// One ray-buffer entry, gathered from / scattered back to the SoA arrays.
 struct WaveRay {

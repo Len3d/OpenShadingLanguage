@@ -683,18 +683,16 @@ osl_init_texture_options(GlobalPtr opt, GlobalPtr sg)
 // below are an ABI contract with VulkanShading::set_textures() in
 // src/testrender/vulkan_shading.cpp.
 //
-//   [kTexTableOffset, +16*40)   slots: { u64 hash | i32 w | i32 h | i64 off |
+//   [fp.tex_table_offset, +16*40)   slots: { u64 hash | i32 w | i32 h | i64 off |
 //                                        i32 channels | i32 nlevels | pad }
-//   [kTexDataOffset, ...)       texels, addressed by slot.offset
+//   [fp.tex_table_offset + 16*40, ...)  texels, addressed by slot.offset
 //
 // What this does NOT do, and therefore diverges from the CPU render: it does
 // not build OIIO's anisotropy ellipse (it uses the s and t footprints only),
 // and it only honours clamp wrap.  `texture(filename, u, v)` in the test scenes
 // stays inside [0,1], so clamp is the right boundary behaviour there.
 
-const int kTexTableOffset = 64 * 1024;
 const int kMaxTextures    = 16;
-const int kTexDataOffset  = kTexTableOffset + kMaxTextures * 40;
 
 // One slot per texture.  The mip chain length is in nlevels; level k starts at
 // offset + sum of the byte sizes of levels 0..k-1, with level k being
@@ -765,7 +763,17 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
     const GlobalCPtr sg_c   = (const GlobalCPtr)sg;
     const long long sg_abs  = *(GlobalI64CPtr)(sg_c + kOffPool);
     const GlobalCPtr block  = sg_c - sg_abs;
-    GlobalTexSlotCPtr tab   = (GlobalTexSlotCPtr)(block + kTexTableOffset);
+    // Where the texture table starts comes from FrameParams (`tex_table_offset`),
+    // not from a constant: the table sits after FrameParams, whose three
+    // MaterialX energy tables pushed it from ~2 KB past the old hard-coded
+    // 64 KB slot -- and the per-sample upload of the parameters then overwrote
+    // the table, so every lookup missed and returned black.
+    const VK_GLOBAL FrameParams* fp_tex
+        = (const VK_GLOBAL FrameParams*)block;
+    const long long tex_tab = fp_tex->tex_table_offset > 0
+                                  ? fp_tex->tex_table_offset
+                                  : (long long)kTexTableOffset;
+    GlobalTexSlotCPtr tab = (GlobalTexSlotCPtr)(block + tex_tab);
     int slot           = -1;
     for (int i = 0; i < kMaxTextures; ++i) {
         if (tab[i].hash == namehash) {
@@ -801,8 +809,6 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
     // The derivatives are taken into texel space first (s scaled by width,
     // t by height) because the ellipse is axis-aligned in texels, not in the
     // 0-1 parameterisation.
-    const VK_GLOBAL FrameParams* fp_tex
-        = (const VK_GLOBAL FrameParams*)block;
     float j00 = dsdx * (float)w;  // d(s in texels) / dx
     float j01 = dsdy * (float)w;  // d(s in texels) / dy
     float j10 = dtdx * (float)h;  // d(t in texels) / dx
@@ -879,7 +885,8 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
             lw = lw > 1 ? lw >> 1 : 1;
             lh = lh > 1 ? lh >> 1 : 1;
         }
-        GlobalFloatCPtr lvl = (GlobalFloatCPtr)(block + kTexDataOffset + lv_off);
+        GlobalFloatCPtr lvl = (GlobalFloatCPtr)(block + tex_tab
+                                         + kMaxTextures * 40 + lv_off);
 
         // OIIO's texture coordinates put t=0 at the *bottom* of the image, and
         // the order the host stores the rows in already matches that, so t
@@ -924,7 +931,8 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
         out[c] = acc0[c] + (acc1[c] - acc0[c]) * blend;
     } else {
         // Mip 0 only: bilinear, clamp to edge.
-        GlobalFloatCPtr lvl = (GlobalFloatCPtr)(block + kTexDataOffset
+        GlobalFloatCPtr lvl = (GlobalFloatCPtr)(block + tex_tab
+                                         + kMaxTextures * 40
                                          + tab[slot].offset);
         float x          = s * (float)w - 0.5f;
         float y          = t * (float)h - 0.5f;

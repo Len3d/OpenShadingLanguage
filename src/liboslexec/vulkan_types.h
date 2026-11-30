@@ -239,8 +239,8 @@ static const int kTraversalStackStride = kTraversalStackDepth * 8;
 // Everything the kernel needs lives in the same one storage buffer:
 //
 //   byte 0                 : FrameParams
-//   kTextureTableOffset    : texture table (unchanged)
-//   kTextureDataOffset     : texture pixels, mip chains back to back
+//   params.tex_table_offset : texture table (after FrameParams, 4 KB aligned)
+//   params.tex_table_offset + 16*40 : texture pixels, mip chains back to back
 //   params.tri_offset      : TriangleIndices per primitive
 //   params.vert_offset     : Vec3 per vertex
 //   params.uv_offset       : Vec2 per vertex
@@ -503,10 +503,32 @@ struct FrameParams {
     /// See the CEF_*/CEI_* indices in vulkan_render.cpp for the field order.
     long long wf_ce_f;
     long long wf_ce_i;
+    /// Where the texture table starts, in bytes from the buffer base.  It sits
+    /// *after* this struct, 4 KB aligned -- it used to be a hard-coded 64 KB,
+    /// which was safe until FrameParams grew past it: the three MaterialX
+    /// energy tables (`mx_dielec_energy` / `mx_dielec_bothfront` /
+    /// `mx_dielec_bothback`, 32x16x16 floats each) took the struct from ~2 KB
+    /// to ~100 KB, so every per-sample upload of FrameParams landed on top of
+    /// the table and of the first texels.  Every `texture()` then missed its
+    /// slot and returned black (which zeroes the closure weight, so the
+    /// textured surfaces rendered as "no shading at all").  The kernel reads
+    /// this field instead of a constant so the two sides cannot drift again.
+    long long tex_table_offset;
 };
 
 /// Where FrameParams sits: the first bytes of the buffer, so the kernel can
 /// find it from the raw argument without a second descriptor.
 static const long long kFrameParamsOffset = 0;
+
+/// Texture region: 16 slots of 40 bytes right after FrameParams, then the
+/// decoded texels, addressed by slot.offset.  Both sides derive these from
+/// sizeof(FrameParams), so a table that grows moves the region instead of
+/// silently overlapping it.
+static const long long kTexTableOffset
+    = (long long)((sizeof(FrameParams) + 4095ull) & ~4095ull);
+static const long long kMaxTexturesABI = 16;
+static const long long kTexDataOffset  = kTexTableOffset + kMaxTexturesABI * 40;
+static_assert(kTexTableOffset >= sizeof(FrameParams),
+              "the texture region has to start past FrameParams");
 
 }  // namespace osl_vk_abi

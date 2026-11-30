@@ -4,6 +4,8 @@
 
 #include "vulkan_shading.h"
 
+#include "vulkan_types.h"
+
 // Built without a Vulkan SDK?  Then this is a stub that reports failure, and
 // testrender simply keeps shading on the CPU.
 #ifndef OSL_USE_VULKAN_HOST
@@ -70,17 +72,23 @@ namespace {
 }  // namespace
 
 
-// Texture region layout.  These three numbers are an ABI contract with
+// Texture region layout.  These numbers are an ABI contract with
 // osl_texture() in liboslexec/vulkan_shadeops.cpp: the kernel reaches the
 // table and the texels by pointer arithmetic from the ShadeBlock pointer,
 // which sits at offset 0 of this buffer.  Change one side and the other breaks.
 //
-//   table: kMaxTextures entries of VkTextureSlot (24 bytes each)
-//   data:  RGBA32F pixels, 16-byte aligned, addressed by slot.offset
-static const size_t kTextureTableOffset = 64 * 1024;
-static const size_t kMaxTextures        = 16;
-static const size_t kTextureDataOffset  = kTextureTableOffset
-    + kMaxTextures * 40;
+// They come from vulkan_types.h rather than being written twice: the table
+// lives *after* FrameParams, 4 KB aligned, because FrameParams holds the
+// MaterialX energy tables and is ~100 KB.  The old fixed 64 KB slot put the
+// table inside the uploaded parameters, so every per-sample upload of them
+// erased the table and the first texels -- which is why the textured surfaces
+// rendered black.
+//
+//   table: kMaxTextures entries of VkTextureSlot (40 bytes each)
+//   data:  texels, `channels` floats each, addressed by slot.offset
+static const size_t kTextureTableOffset = osl_vk_abi::kTexTableOffset;
+static const size_t kMaxTextures        = osl_vk_abi::kMaxTexturesABI;
+static const size_t kTextureDataOffset  = osl_vk_abi::kTexDataOffset;
 
 struct VulkanShading::Impl {
     VkInstance instance    = VK_NULL_HANDLE;

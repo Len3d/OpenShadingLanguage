@@ -2496,8 +2496,18 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
         fp.tex_mode = atoi(tm);
     // Calibration of the device mip selector against OIIO (see vulkan_types.h):
     // footprint_scale folds OIIO's filter-width factor, lod_bias its blur terms.
-    fp.tex_foot_scale = 2.0f;
+    // Re-measured on render-uv once the texture table stopped being overwritten
+    // by the FrameParams upload: the old 2.0 / -1.0 asked for three quarters of
+    // a level too much blur (mean 1.64e-4, 7 px over the 0.013 threshold), while
+    // 1.5 / -1.0 lands at 1.47e-4 with a single pixel over it.  The other texture
+    // scenes do not move at all between the two settings.
+    fp.tex_foot_scale = 1.5f;
     fp.tex_lod_bias   = -1.0f;
+    // Where the device should look for the texture table.  The kernel reads this
+    // instead of a compile-time constant: the region sits after FrameParams, so
+    // the MaterialX energy tables that live in here cannot push the struct onto
+    // top of it (see kTexTableOffset in vulkan_types.h).
+    fp.tex_table_offset = (long long)kTexTableOffset;
     if (const char* fs = getenv("OSL_VULKAN_TEX_FOOT_SCALE"))
         fp.tex_foot_scale = (float)atof(fs);
     if (const char* lb = getenv("OSL_VULKAN_TEX_LOD_BIAS"))
@@ -2799,6 +2809,34 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                                 i, (double)ox[i], (double)oy[i], (double)oz[i],
                                 (double)dx[i], (double)dy[i], (double)dz[i]);
                 }
+            }
+            if (getenv("OSL_VULKAN_DBG_TEXBUF") && s == 0 && b == 0) {
+                // Temporary probe: what the kernel parked in the first
+                // ShadeBlock's pool head, and what the texture table holds.
+                struct RawSlot {
+                    unsigned long long hash;
+                    int width, height;
+                    long long offset;
+                    int channels, nlevels, pad0, pad1;
+                };
+                long long head[2] = { -1, -1 };
+                m_vk->download(arena_off + 320, head, sizeof(head), err);
+                RawSlot slots[3] {};
+                m_vk->download((size_t)osl_vk_abi::kTexTableOffset, slots,
+                               sizeof(slots), err);
+                fprintf(stderr,
+                        "[vulkan] dbgtex: arena_off=%lld sg_abs=%lld head_tab=%lld"
+                        " fp_tab=%lld host_tab=%zu\n",
+                        (long long)arena_off, head[0], head[1],
+                        (long long)fp.tex_table_offset,
+                        (size_t)osl_vk_abi::kTexTableOffset);
+                for (int i = 0; i < 3; ++i)
+                    fprintf(stderr,
+                            "[vulkan] dbgtex: slot%d hash=%llu w=%d h=%d "
+                            "off=%lld ch=%d nl=%d\n",
+                            i, slots[i].hash, slots[i].width, slots[i].height,
+                            slots[i].offset, slots[i].channels,
+                            slots[i].nlevels);
             }
             // ---- is another wave worth dispatching? -------------------------
             // Nothing below reads a dead path: the shading pass returns before it
