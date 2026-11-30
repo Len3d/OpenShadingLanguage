@@ -1114,6 +1114,37 @@ inline void mf_fast_sincos(float x, float& sine, float& cosine)
     cosine = cu < -1.0f ? -1.0f : (cu > 1.0f ? 1.0f : cu);
 }
 
+/// fmath.h:1676/1714 -- fast_sinpi / fast_cospi.  These are *deliberately*
+/// crude: sin(x*pi) through a 4-term lerp whose absolute error reaches
+/// 9.2e-4, and cos(x*pi) is fast_sinpi(x+0.5).  But the CPU's
+/// `BSDLConfig::Fast::sinpif`/`cospif` (testrender/bsdl_config.h:42-49) are
+/// exactly these, and `spi::VolumeLobe::sample_phase`
+/// (BSDL/SPI/bsdf_volume_impl.h:87-90) builds the Henyey-Greenstein draw out
+/// of them.  The device used to call the accurate sinf/cosf here, so its
+/// scattered directions differed from the CPU's by up to 1e-3 rad in azimuth;
+/// deep multiple-scattering chains inside the anisotropic_vdf spheres then
+/// drift apart and, in `render-mx-anisotropic-vdf`, a whole path can miss
+/// (or hit) the envmap's hard-edged sun disk -- a 1000x radiance jump from a
+/// sub-texel direction difference.  Same constants, same operations, same
+/// order, and no contraction (the add-bias trick only works exactly without
+/// one).
+inline float mf_fast_sinpi(float x)
+{
+#pragma clang fp contract(off)
+    // strip the integral part, so the domain is [-1,1]
+    const float z = x - ((x + 25165824.0f) - 25165824.0f);
+    const float y = z - z * __builtin_fabsf(z);
+    const float Q = 3.10396624f;
+    const float P = 3.584135056f;  // P = 16 - 4*Q
+    return y * (Q + P * __builtin_fabsf(y));
+}
+
+inline float mf_fast_cospi(float x)
+{
+#pragma clang fp contract(off)
+    return mf_fast_sinpi(x + 0.5f);
+}
+
 /// fmath.h:1775 -- fast_atan2(float, float), scalar variant (the build does not
 /// define OIIO_FMATH_SIMD_FRIENDLY, which is what selects the argument-swap
 /// branch of the reduction; the two differ in the last bit of the ratio).
@@ -3839,6 +3870,7 @@ inline void
 med_phase_sample (float g, const Vec3& wo, float rx, float ry, Vec3& wi,
                   float& pdf)
 {
+#pragma clang fp contract(off)
     // `Frame(Z)`'s ortho_build (BSDL/tools.h:462-475, Duff et al.).
     const Vec3 Z  = mul (wo, -1.0f);
     const float s = __builtin_copysignf (1.0f, Z.z);
@@ -3858,8 +3890,11 @@ med_phase_sample (float g, const Vec3& wo, float rx, float ry, Vec3& wi,
     const float sinTheta
         = __builtin_sqrtf (bmaxf (0.0f, 1.0f - cosTheta * cosTheta));
     const float phi    = 2.0f * ry;
-    const float cosPhi = __builtin_cosf (phi * 3.14159265358979323846f);
-    const float sinPhi = __builtin_sinf (phi * 3.14159265358979323846f);
+    // `BSDLConfig::Fast::cospif`/`sinpif`, i.e. OIIO::fast_cospi/fast_sinpi --
+    // with the ~1e-3-accuracy approximation the CPU actually uses, not an
+    // accurate cos/sin (see mf_fast_sinpi).
+    const float cosPhi = mf_fast_cospi (phi);
+    const float sinPhi = mf_fast_sinpi (phi);
     wi = add (add (mul (X, sinTheta * cosPhi), mul (Y, sinTheta * sinPhi)),
               mul (Z, cosTheta));
     pdf = med_phase_func (vk_clampf (-cosTheta, -1.0f, 1.0f), g);
