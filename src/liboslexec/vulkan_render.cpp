@@ -1145,6 +1145,26 @@ inline float mf_fast_cospi(float x)
     return mf_fast_sinpi(x + 0.5f);
 }
 
+/// fmath.h:1723 -- fast_acos.  One cubic in `m = 1-|x|` under a square root,
+/// good to 4.5e-5 absolute.  The CPU's `BSDLConfig::Fast::acosf`
+/// (testrender/bsdl_config.h:34-37) is this function, and
+/// `mtx::OrenNayarDiffuseLobe::E_FON_analytic`
+/// (BSDL/MTX/bsdf_oren_nayar_diffuse_impl.h:36) feeds it the cosine of the
+/// view/sample direction to build the energy-compensation term, so the device
+/// has to see the same value.  Same polynomial, same order, denormal crush
+/// included.
+inline float mf_fast_acos(float x)
+{
+#pragma clang fp contract(off)
+    const float f = __builtin_fabsf (x);
+    const float m = (f < 1.0f) ? 1.0f - (1.0f - f) : 1.0f;  // clamp, crush denormals
+    const float a = __builtin_sqrtf (1.0f - m)
+                    * (1.5707963267f
+                       + m * (-0.213300989f
+                              + m * (0.077980478f + m * -0.02164095f)));
+    return x < 0.0f ? 3.14159265358979323846f - a : a;
+}
+
 /// fmath.h:1775 -- fast_atan2(float, float), scalar variant (the build does not
 /// define OIIO_FMATH_SIMD_FRIENDLY, which is what selects the argument-swap
 /// branch of the reduction; the two differ in the last bit of the ratio).
@@ -2029,12 +2049,35 @@ sheen_sample_vk (VK_GLOBAL const FrameParams* fp, const ClosureEntryVK& p,
 // MaterialX Oren-Nayar diffuse (`oren_nayar_diffuse_bsdf`), device side
 // ---------------------------------------------------------------------------
 //
-// `mtx::OrenNayarDiffuseLobe` (bsdf_oren_nayar_diffuse_impl.h): the Fujii
-// "tiny improvement" QON form, cosine sampled, and it reports roughness 1.0
-// (`Base(lobe, N, 1.0f, ...)`), i.e. it is a diffuse-family lobe for
-// `regularize_roughness`.  With `energy_compensation` off -- which is what the
-// closure defaults to and what every scene here asks for -- the eval is the
-// three-term form at :56-69; the compensated variant (:70-96) is not modelled.
+// `mtx::OrenNayarDiffuseLobe` (bsdf_oren_nayar_diffuse_impl.h): cosine sampled,
+// and it reports roughness 1.0 (`Base(lobe, N, 1.0f, ...)`), i.e. it is a
+// diffuse-family lobe for `regularize_roughness`.  Two evals hang off the
+// closure's `energy_compensation` flag, which arrives per point in the entry's
+// `mode`: the Fujii "tiny improvement" QON form at :56-69 when it is off, and
+// Portsmouth's energy-conserving FON + multiple-scattering fit at :70-96 when
+// it is on.  Both share the cosine pdf (:54).
+
+/// `OrenNayarDiffuseLobe::E_FON_analytic` (:29-40): the FON lobe's
+/// directional-hemispherical reflectance, needed at both ends of the segment
+/// once compensation is on.  `constant1_FON = 0.5 - 2/(3 pi)` and
+/// `constant2_FON = 2/3 - 28/(15 pi)` (decl.h:57-58) are folded here to the
+/// exact float32 values the CPU's constant folding produces.
+inline float
+mx_on_efon_vk (float mu, float sigma)
+{
+#pragma clang fp contract(off)
+    const float AF = 1.0f / (1.0f + 0.287793398f * sigma);  // constant1_FON
+    const float BF = sigma * AF;
+    const float s2 = 1.0f - mu * mu;
+    const float Si = __builtin_sqrtf (s2 > 0.0f ? s2 : 0.0f);
+    const float G  = Si * (mf_fast_acos (mu) - Si * mu)
+                     + 2.0f
+                           * (((Si / (mu > 1e-7f ? mu : 1e-7f))
+                               * (1.0f - Si * Si * Si))
+                              - Si)
+                           * (1.0f / 3.0f);
+    return AF + (BF * 0.31830988618f) * G;  // ONEOVERPI = 1/PI
+}
 
 inline void
 mx_on_eval_vk (const ClosureEntryVK& p, const Vec3& wo, const Vec3& wi,
@@ -2055,13 +2098,44 @@ mx_on_eval_vk (const ClosureEntryVK& p, const Vec3& wo, const Vec3& wi,
     pdf             = cosNI * 0.31830988618f;
     float rough     = p.xalpha;
     rough           = rough < 0.0f ? 0.0f : (rough > 1.0f ? 1.0f : rough);
-    const float s2  = rough * rough;
-    const float A   = 1.0f - 0.5f * s2 / (s2 + 0.33f);
-    const float B   = 0.45f * s2 / (s2 + 0.09f);
-    float stinv     = 0.0f;
-    if (s > 0.0f)
-        stinv = s / (cosNI > cosNO ? cosNI : cosNO);
-    weight = mul (p.albedo_tint, A + B * stinv);
+    if (p.mode == 0) {
+        const float s2 = rough * rough;
+        const float A  = 1.0f - 0.5f * s2 / (s2 + 0.33f);
+        const float B  = 0.45f * s2 / (s2 + 0.09f);
+        float stinv    = 0.0f;
+        if (s > 0.0f)
+            stinv = s / (cosNI > cosNO ? cosNI : cosNO);
+        weight = mul (p.albedo_tint, A + B * stinv);
+        return;
+    }
+
+    {
+#pragma clang fp contract(off)
+        // FON lobe (:78-80).  Note the stinv clamp: the CPU keeps the (<= 0)
+        // value of `s` when it is not positive, it does not zero it.
+        const float AF    = 1.0f / (1.0f + 0.287793398f * rough);
+        const float stinv = s > 0.0f
+                                ? s / (cosNI > cosNO ? cosNI : cosNO)
+                                : s;
+        const float f_ss  = AF * (1.0f + rough * stinv);
+        const float EFo   = mx_on_efon_vk (cosNO, rough);
+        const float EFi   = mx_on_efon_vk (cosNI, rough);
+        const float avgEF = AF * (1.0f + 0.0724882483f * rough);  // constant2_FON
+        // Portsmouth's multiple-scattering fit (:85-93); `rho_ms` is squared
+        // albedo attenuated by `avgEF` and renormalised by the energy the
+        // single-scattering FON lobe already carries.
+        const float f_ms = (1.0f - EFo > 1e-7f ? 1.0f - EFo : 1e-7f)
+                           * (1.0f - EFi > 1e-7f ? 1.0f - EFi : 1e-7f)
+                           / (1.0f - avgEF > 1e-7f ? 1.0f - avgEF : 1e-7f);
+        const float u = 1.0f - avgEF > 0.0f ? 1.0f - avgEF : 0.0f;
+        const Vec3 alb = p.albedo_tint;
+        weight = mk (alb.x * f_ss
+                         + alb.x * alb.x * avgEF / (1.0f - alb.x * u) * f_ms,
+                     alb.y * f_ss
+                         + alb.y * alb.y * avgEF / (1.0f - alb.y * u) * f_ms,
+                     alb.z * f_ss
+                         + alb.z * alb.z * avgEF / (1.0f - alb.z * u) * f_ms);
+    }
 }
 
 inline void
