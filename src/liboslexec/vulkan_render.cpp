@@ -1173,6 +1173,15 @@ struct ClosureEntryVK {
     Vec3 albedo_tint;  ///< sheen / oren_nayar_diffuse_bsdf: its `albedo`
     int mode;          ///< sheen: 0 Conty-Kulla, 1 Zeltner;
                        ///< oren_nayar_diffuse_bsdf: energy_compensation
+    /// SPI thin layer (`spi::ThinLayerLobe::Data`, bsdf_thinlayer_decl.h:115):
+    /// the slab's thickness, the Fresnel-split clamp and the per-channel
+    /// absorption of one trip through it.  The roughness rides in `xalpha`
+    /// and the anisotropy (which *is* a separate parameter here, unlike the
+    /// MaterialX lobes whose x/y alphas fold it in) in `aniso`.
+    float thickness;
+    float prob_clamp;
+    float aniso;
+    Vec3 sigma_t;
     long long off;  ///< arena offset of the node, for parameters read on demand
 };
 
@@ -2724,13 +2733,19 @@ static const int TRANSPARENT_ID_VK = 12;
 /// turns it into a `Transparent` as well (shading.cpp:1601-1604).
 static const int MX_TRANSPARENT_ID_VK = 21;
 
-/// The MaterialX closures this kernel does not model: `mx_generalized_schlick`
-/// (19), `mx_translucent` (20), `mx_subsurface` (22) and the SPI thin layer
-/// (28).  The CPU builds a real BSDL lobe for each of them; the device flattens
-/// them onto the Lambert component instead, which is exactly what the two-slot
-/// kernel's accumulated-albedo shortcut did -- and is closer to the truth than
-/// dropping them: a family the sampler refuses turns every path on that
-/// material into a dead one (a black furnace).
+/// The SPI thin layer (`thinlayer(N, U, IOR, roughness, anisotropy, thickness,
+/// refl_tint, refr_tint, sigma_t)`, shading.cpp:116): a GGX micro-facet over a
+/// slab whose reflection and refraction are the geometric series of internal
+/// bounces, plus an energy-compensating cosine lobe.  The device models it in
+/// full (`thin_eval_vk` / `thin_sample_vk`).
+static const int SPI_THINLAYER_ID_VK = 28;
+
+/// The MaterialX closures this kernel does not model: `mx_translucent` (20)
+/// and `mx_subsurface` (22).  The CPU builds a real BSDL lobe for each of them;
+/// the device flattens them onto the Lambert component instead, which is
+/// exactly what the two-slot kernel's accumulated-albedo shortcut did -- and is
+/// closer to the truth than dropping them: a family the sampler refuses turns
+/// every path on that material into a dead one (a black furnace).
 ///
 /// `mx_burley_diffuse` (16) is no longer in this list: it is modelled properly
 /// by `burley_eval_vk`, which is the only way to match the CPU, since Burley's
@@ -2741,13 +2756,16 @@ static const int MX_TRANSPARENT_ID_VK = 21;
 /// `mx_dielectric_eval_vk`, with `micro_eta_vk` / `micro_fresnel_vk` /
 /// `micro_prob_vk` giving it the IOR and colour Fresnel that body needs.
 ///
+/// `spi_thinlayer` (28) is gone for the same reason: `thin_eval_vk` answers for
+/// both halves of it and for the cosine lobe the series leaves behind.
+///
 /// Rewriting the id at flatten time rather than adding a branch to
 /// `component_eval` / `lobe_sample_vk` keeps those call sites free of a lobe
 /// apiece for the families still unmodelled.
 inline bool
 closure_is_lambert_fallback_vk (int id)
 {
-    return id == 20 || id == 22 || id == 28;
+    return id == 20 || id == 22;
 }
 
 // ---- compile-time closure sets ---------------------------------------------
@@ -2855,6 +2873,10 @@ fill_closure_entry (ClosureEntryVK& e, int id, long long off, const Vec3& w,
     e.refr_tint = mk (0.0f, 0.0f, 0.0f);
     e.albedo_tint = mk (0.0f, 0.0f, 0.0f);
     e.mode     = 0;
+    e.thickness   = 0.0f;
+    e.prob_clamp  = 0.0f;
+    e.aniso       = 0.0f;
+    e.sigma_t     = mk (0.0f, 0.0f, 0.0f);
     if (id == FRESNEL_REFLECTION_ID_VK || id == REFRACTION_ID_VK) {
         // ReflectionParams / RefractionParams { Vec3 N; float eta }
         e.N   = load_vec ((GlobalCVec3)(node + 16));
@@ -2967,6 +2989,24 @@ fill_closure_entry (ClosureEntryVK& e, int id, long long off, const Vec3& w,
         e.albedo_tint = load_vec ((GlobalCVec3)(node + 28));
         const float r = *(VK_GLOBAL const float*)(node + 40);
         e.xalpha      = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+    } else if (id == SPI_THINLAYER_ID_VK) {
+        // `spi::ThinLayerLobe::Data` (bsdf_thinlayer_decl.h:115-126), which is
+        // *not* a LayeredData (its `Data` is a plain struct), so the parameters
+        // start right after the 16-byte component header: Vec3 N (16), Vec3 T
+        // (28), float IOR (40), roughness (44), anisotropy (48), thickness
+        // (52), prob_clamp (56), C3f refl_tint (60), C3f refr_tint (72),
+        // C3f sigma_t (84).  `T` is the side vector the shader passes as `U`
+        // and the lobe orients its GGX ellipse on it (`Frame(Z, T)`).
+        e.N         = load_vec ((GlobalCVec3)(node + 16));
+        e.U         = load_vec ((GlobalCVec3)(node + 28));
+        e.eta       = *(VK_GLOBAL const float*)(node + 40);
+        e.xalpha    = *(VK_GLOBAL const float*)(node + 44);
+        e.aniso     = *(VK_GLOBAL const float*)(node + 48);
+        e.thickness = *(VK_GLOBAL const float*)(node + 52);
+        e.prob_clamp = *(VK_GLOBAL const float*)(node + 56);
+        e.refl_tint = load_vec ((GlobalCVec3)(node + 60));
+        e.refr_tint = load_vec ((GlobalCVec3)(node + 72));
+        e.sigma_t   = load_vec ((GlobalCVec3)(node + 84));
     }
 }
 
@@ -3192,7 +3232,11 @@ enum {
     CEF_REFR = 23,  ///< 3 floats: dielectric transmission tint
     CEF_TINT = 26,  ///< 3 floats: sheen / mx oren-nayar albedo
     CEF_ALB  = 29,  ///< 3 floats: the component's `get_albedo`
-    CEF_PICK = 32   ///< the lobe's entry in the mixture's `pdfs[]`
+    CEF_PICK = 32,  ///< the lobe's entry in the mixture's `pdfs[]`
+    CEF_THK  = 33,  ///< SPI thin layer: slab thickness
+    CEF_PCL  = 34,  ///< SPI thin layer: `prob_clamp`
+    CEF_ANI  = 35,  ///< SPI thin layer: anisotropy
+    CEF_SGT  = 36   ///< 3 floats: SPI thin layer `sigma_t`
 };
 
 enum {
@@ -3256,6 +3300,12 @@ ce_store(GlobalPtr base, VK_GLOBAL const FrameParams* p, unsigned pix, int i,
     f[CEF_ALB + 1] = 0.0f;
     f[CEF_ALB + 2] = 0.0f;
     f[CEF_PICK]    = 0.0f;
+    f[CEF_THK]     = e.thickness;
+    f[CEF_PCL]     = e.prob_clamp;
+    f[CEF_ANI]     = e.aniso;
+    f[CEF_SGT + 0] = e.sigma_t.x;
+    f[CEF_SGT + 1] = e.sigma_t.y;
+    f[CEF_SGT + 2] = e.sigma_t.z;
     n[CEI_ID]       = e.id;
     n[CEI_REFRACT]  = e.refract;
     n[CEI_MODE]     = e.mode;
@@ -3282,6 +3332,10 @@ ce_load(GlobalPtr base, VK_GLOBAL const FrameParams* p, unsigned pix, int i)
     e.refl_tint   = mk(f[CEF_REFL + 0], f[CEF_REFL + 1], f[CEF_REFL + 2]);
     e.refr_tint   = mk(f[CEF_REFR + 0], f[CEF_REFR + 1], f[CEF_REFR + 2]);
     e.albedo_tint = mk(f[CEF_TINT + 0], f[CEF_TINT + 1], f[CEF_TINT + 2]);
+    e.thickness   = f[CEF_THK];
+    e.prob_clamp  = f[CEF_PCL];
+    e.aniso       = f[CEF_ANI];
+    e.sigma_t     = mk(f[CEF_SGT + 0], f[CEF_SGT + 1], f[CEF_SGT + 2]);
     e.id          = n[CEI_ID];
     e.refract     = n[CEI_REFRACT];
     e.mode        = n[CEI_MODE];
@@ -4180,6 +4234,599 @@ inline void mis_update_eval_vk (Vec3& w, float& pdf, Vec3 ow, float opdf,
 }
 
 
+// ---------------------------------------------------------------------------
+// SPI thin layer (`thinlayer`, testrender closure 28), device side
+// ---------------------------------------------------------------------------
+//
+// `SpiThinLayer` (shading.cpp:116-127) wraps
+// `bsdl::spi::ThinLayerLobe<BSDLLobe>`: a GGX micro-facet over a slab of
+// `thickness` whose reflection and refraction are not the single-scatter
+// Fresnel pair but the geometric series of internal bounces inside the slab
+// (`sum_refl_series` / `sum_refr_series`, bsdf_thinlayer_impl.h:82-115),
+// attenuated per channel by `sigma_t` over the distance the refracted ray
+// travels.  Whatever energy that series cannot return -- `Eo`, a lookup in
+// `spi::Thinlayer`'s baked table -- goes to a cosine lobe, split between the
+// reflected and the transmitted side by the same series and tinted by
+// `refl_tint` / `refr_tint`, which is what keeps the lobe energy preserving.
+//
+// Two pieces that no other lobe here needs:
+//   * the refraction half is estimated off a *flipped* reflection (`wif` has
+//     `|wi.z|`, the drawn direction is a reflection with a negated z) and the
+//     micro-normal's slopes are rescaled on the way in and out, with the
+//     matching Jacobian `J` in the pdf -- so a transmissive slab still draws
+//     from the GGX reflection density;
+//   * `Eo` comes from the table in `FrameParams::tl_energy` (vulkan_types.h),
+//     read with the same two-stage linear interpolation the CPU does in
+//     `TabulatedEnergyCurve<Thinlayer>::Emiss_eval`.
+
+static const float kThinIorMin   = 1.001f;  // ThinFresnel::IOR_MIN
+static const float kThinIorMax   = 5.0f;    // ThinFresnel::IOR_MAX
+static const float kThinAvgInvCos = 2.2f;   // Thinlayer::AVG_INV_COS
+static const int kThinNf          = 32;
+static const int kThinNr          = 16;
+static const int kThinNc          = 16;
+static const float kOneOverPi     = 0.31830988618f;  // ONEOVERPI
+
+/// `ThinFresnel::eval` (bsdf_thinlayer_impl.h:24-34): the dielectric Fresnel
+/// of a slab surface, with `eta` already clamped into (1, 5].
+inline float thin_fresnel_vk (float eta, float c)
+{
+#pragma clang fp contract(off)
+    const float g = __builtin_sqrtf (eta * eta - 1.0f + c * c);
+    const float A = (g - c) / (g + c);
+    const float B = (c * (g + c) - 1.0f) / (c * (g - c) + 1.0f);
+    return 0.5f * A * A * (1.0f + B * B);
+}
+
+/// `avg_fresnel_dielectric` (tools.h:406-415), the cosine-weighted average the
+/// slab's internal bounces converge to as its roughness grows.
+inline float thin_avg_fresnel_vk (float eta)
+{
+#pragma clang fp contract(off)
+    if (eta < 1.0f)
+        return 0.997118f
+               + eta * (0.1014f + eta * (-0.965241f - eta * 0.130607f));
+    return (eta - 1.0f) / (4.08567f + 1.00071f * eta);
+}
+
+/// `ThinFresnel::table_index` (bsdf_thinlayer_impl.h:70-80): the fresnel row of
+/// the energy table, sqrt-stretched because the table is uniform in IOR.
+inline float thin_fresnel_index_vk (float eta)
+{
+#pragma clang fp contract(off)
+    const float seta = eta < 1.0f ? 1.0f / eta : eta;
+    const float x    = (vk_clampf (seta, kThinIorMin, kThinIorMax) - kThinIorMin)
+                    * (1.0f / (kThinIorMax - kThinIorMin));
+    return __builtin_sqrtf (x);
+}
+
+/// `sum_refl_series` (bsdf_thinlayer_impl.h:82-98): the energy the slab sends
+/// back out after any number of internal bounces, `Rout + Tin (1-Rin) Rin A^2 /
+/// (1 - Rin^2 A^2)`.  The `1 - b < EPSILON` branch is the geometric series'
+/// singularity guard, where the limit is `Tin * 0.5` if nothing is absorbed.
+inline float thin_refl_series_vk (float Rout, float Tin, float Rin, float A)
+{
+#pragma clang fp contract(off)
+    const float rA = Rin * A;
+    const float b  = rA * rA;
+    if (1.0f - b < 1e-4f)  // BSDL::EPSILON
+        return Rout + (A < 1.0f ? 0.0f : Tin * 0.5f);
+    return Rout + Tin * (1.0f - Rin) * A * A * Rin / (1.0f - b);
+}
+
+/// `sum_refr_series` (bsdf_thinlayer_impl.h:100-115): the energy that exits on
+/// the other side, `Tin A (1-Rin) / (1 - Rin^2 A^2)`.
+inline float thin_refr_series_vk (float Rout, float Tin, float Rin, float A)
+{
+#pragma clang fp contract(off)
+    const float rA = Rin * A;
+    const float b  = rA * rA;
+    if (1.0f - b < 1e-4f)
+        return A < 1.0f ? 0.0f : Tin * 0.5f;
+    return Tin * (1.0f - Rin) * A / (1.0f - b);
+}
+
+/// `TabulatedEnergyCurve<Thinlayer>::interpolate_emiss` (microfacet_tools_impl.h:
+/// 114-148): bilinear in (fresnel row, roughness row) at one cosine index.
+inline float thin_emiss_at_vk (VK_GLOBAL const FrameParams* fp, float rf,
+                               float ff, int ra, int rb, int fa, int fb, int i)
+{
+#pragma clang fp contract(off)
+    const float v00 = fp->tl_energy[(fa * kThinNr + ra) * kThinNc + i];
+    const float v01 = fp->tl_energy[(fa * kThinNr + rb) * kThinNc + i];
+    const float v10 = fp->tl_energy[(fb * kThinNr + ra) * kThinNc + i];
+    const float v11 = fp->tl_energy[(fb * kThinNr + rb) * kThinNc + i];
+    const float a   = v00 + (v01 - v00) * rf;
+    const float b   = v10 + (v11 - v10) * rf;
+    return a + (b - a) * ff;
+}
+
+/// `TabulatedEnergyCurve<Thinlayer>::Emiss_eval` (microfacet_tools_impl.h:178-210):
+/// the missing energy at this cosine.  The cosine axis is *not* uniform (entry i
+/// is at `max(i/15, 1e-6)`), so the bin is found first and the two neighbours
+/// interpolated.
+inline float thin_eo_vk (VK_GLOBAL const FrameParams* fp, float roughness,
+                         float fresnel_index, float c)
+{
+#pragma clang fp contract(off)
+    float rf = roughness * (float)(kThinNr - 1);
+    int ra   = (int)rf;
+    ra       = ra < 0 ? 0 : (ra > kThinNr - 1 ? kThinNr - 1 : ra);
+    int rb   = ra + 1 < kThinNr - 1 ? ra + 1 : kThinNr - 1;
+    rf -= (float)ra;
+
+    float ff = vk_clampf (fresnel_index, 0.0f, 1.0f) * (float)(kThinNf - 1);
+    int fa   = (int)ff;
+    fa       = fa < 0 ? 0 : (fa > kThinNf - 1 ? kThinNf - 1 : fa);
+    int fb   = fa + 1 < kThinNf - 1 ? fa + 1 : kThinNf - 1;
+    ff -= (float)fa;
+
+    float cos0 = 1e-6f;
+    if (c <= cos0)
+        return thin_emiss_at_vk (fp, rf, ff, ra, rb, fa, fb, 0);
+    for (int i = 1; i < kThinNc; ++i) {
+        float cos1 = (float)i * (1.0f / (float)(kThinNc - 1));
+        cos1       = cos1 > 1e-6f ? cos1 : 1e-6f;
+        if (c < cos1) {
+            const float q = (c - cos0) / (cos1 - cos0);
+            const float e0 = thin_emiss_at_vk (fp, rf, ff, ra, rb, fa, fb, i - 1);
+            const float e1 = thin_emiss_at_vk (fp, rf, ff, ra, rb, fa, fb, i);
+            return e0 + (e1 - e0) * q;
+        }
+        cos0 = cos1;
+    }
+    return thin_emiss_at_vk (fp, rf, ff, ra, rb, fa, fb, kThinNc - 1);
+}
+
+/// `tools.h:307-335` `refract`: zero on total internal reflection, which is what
+/// `attenuation` turns into a zero `cosNR` (no path through the slab).
+inline Vec3 thin_refract_vk (const Vec3& E, const Vec3& N, float eta)
+{
+#pragma clang fp contract(off)
+    Vec3 R = mk (0.0f, 0.0f, 0.0f);
+    if (eta == 0.0f)
+        return R;
+    float cosi = dot (E, N);
+    Vec3 Nn;
+    float neta;
+    if (cosi > 0.0f) {
+        neta = 1.0f / eta;
+        Nn   = N;
+    } else {
+        cosi = -cosi;
+        neta = eta;
+        Nn   = mul (N, -1.0f);
+    }
+    const float arg = 1.0f - (neta * neta * (1.0f - cosi * cosi));
+    if (arg >= 0.0f) {
+        const float dnp = __builtin_sqrtf (arg);
+        const float nK  = (neta * cosi) - dnp;
+        R = normalize (add (mul (E, -neta), mul (Nn, nK)));
+    }
+    return R;
+}
+
+/// Everything `ThinLayerLobe`'s constructor bakes (bsdf_thinlayer_impl.h:339-360)
+/// for one call: the slab, its GGX alphas, its clamped IOR, and the lobe frame.
+struct ThinVK {
+    GgxVK d;  ///< `ThinMicrofacet::d`: the alphas plus the raw roughness
+    float eta;  ///< `ThinFresnel`'s clamped IOR
+    float thickness, prob_clamp;
+    Vec3 sigma_t;
+    Vec3 refl_tint, refr_tint;  ///< `clamped(0, 1)` by the CPU's constructor
+    Vec3 X, Y, Z;               ///< `Frame(visible_normal, T)`
+};
+
+inline void thin_begin_vk (ThinVK& t, const ClosureEntryVK& e, const Vec3& wo,
+                           float path_rough)
+{
+#pragma clang fp contract(off)
+    // `globals.regularize_roughness(CLAMP(data.roughness, 0, 1))`
+    float rough = e.xalpha;
+    rough       = rough < 0.0f ? 0.0f : (rough > 1.0f ? 1.0f : rough);
+    rough       = 1.0f - (1.0f - rough) * (1.0f - path_rough);
+    t.d.roughness = rough;
+    // `GGXDist(rough, aniso)` (microfacet_tools_decl.h): the alphas are the
+    // squared roughness split by the anisotropy, floored at ALPHA_MIN.
+    const float r2 = rough * rough;
+    t.d.ax = bmaxf (r2 * (1.0f + e.aniso), 1e-5f);
+    t.d.ay = bmaxf (r2 * (1.0f - e.aniso), 1e-5f);
+    t.eta         = vk_clampf (e.eta, kThinIorMin, kThinIorMax);
+    t.thickness   = e.thickness;
+    t.prob_clamp  = e.prob_clamp;
+    t.sigma_t     = e.sigma_t;
+    t.refl_tint   = mk (vk_clampf (e.refl_tint.x, 0.0f, 1.0f),
+                        vk_clampf (e.refl_tint.y, 0.0f, 1.0f),
+                        vk_clampf (e.refl_tint.z, 0.0f, 1.0f));
+    t.refr_tint   = mk (vk_clampf (e.refr_tint.x, 0.0f, 1.0f),
+                        vk_clampf (e.refr_tint.y, 0.0f, 1.0f),
+                        vk_clampf (e.refr_tint.z, 0.0f, 1.0f));
+    // `Base(lobe, globals.visible_normal(data.N), data.T, ...)`
+    t.Z = visible_normal_vk (wo, e.N);
+    mx_conductor_frame (t.Z, e.U, t.X, t.Y);
+}
+
+/// `ThinMicrofacet::fresnel_prob` (bsdf_thinlayer_impl.h:198-205).
+inline float thin_fresnel_prob_vk (float prob_clamp, float f)
+{
+    const float safe = vk_clampf (f, 0.2f, 0.8f);
+    return (1.0f - prob_clamp) * f + prob_clamp * safe;
+}
+
+/// `ThinMicrofacet::refraction_slope_scale` (bsdf_thinlayer_impl.h:242-278): how
+/// much narrower the micro-normal a refraction sees is, from the Belcour
+/// entry/exit Jacobians, capped so the implied roughness never exceeds one.
+inline float thin_refr_scale_vk (const ThinVK& t, float cosNO)
+{
+#pragma clang fp contract(off)
+    cosNO = bminf (cosNO, 1.0f);
+    const float inveta = 1.0f / t.eta;
+    float s            = 1.0f - cosNO * cosNO;
+    s                  = s > 0.0f ? s : 0.0f;
+    const float sinNI  = inveta * __builtin_sqrtf (s);
+    if (sinNI > 1.0f)
+        return 1.0f;
+    const float cosNI = -__builtin_sqrtf (bmaxf (1.0f - sinNI * sinNI, 0.0f));
+    const float jentry = 1.0f + inveta * (cosNO / cosNI);
+    const float jexit  = 1.0f + t.eta * (cosNI / cosNO);
+    const float var    = (jentry * jentry + jexit * jexit) / 4.0f;
+    const float maxs   = 1.0f / t.d.roughness;
+    const float ret    = __builtin_sqrtf (var / cosNO);
+    return ret < maxs ? ret : maxs;
+}
+
+/// `ThinMicrofacet::scale_slopes` (bsdf_thinlayer_impl.h:280-285).
+inline Vec3 thin_scale_slopes_vk (const Vec3& m, float s)
+{
+    return normalize (mk (m.x * s, m.y * s, m.z));
+}
+
+/// `ThinMicrofacet::attenuation` (bsdf_thinlayer_impl.h:287-323): the per-channel
+/// energy the slab sends back and through, `Rout/Tin` from the surface Fresnel,
+/// `Rin` from the internal one, over `d = thickness * LERP(rough, 1/cosNR, 2.2)`
+/// of absorbing glass.  `m` is the micro-normal the scatter is measured against.
+inline void thin_atten_vk (const ThinVK& t, const Vec3& wo, const Vec3& m,
+                           Vec3& refl, Vec3& refr)
+{
+#pragma clang fp contract(off)
+    const Vec3  wr    = thin_refract_vk (wo, m, t.eta);
+    const float cosNO = bminf (dot (wo, m), 1.0f);
+    const float cosNR = vk_clampf (-wr.z, 0.0f, 1.0f);
+    const float invC  = 1.0f / bmaxf (cosNR, 1e-6f);
+    const float d     = t.thickness
+                    * ((1.0f - t.d.roughness) * invC
+                       + t.d.roughness * kThinAvgInvCos);
+    const float Rout = thin_fresnel_vk (t.eta, cosNO);
+    const float Tin  = 1.0f - Rout;
+    const float fin  = fresnel_dielectric_vk (cosNR, 1.0f / t.eta);
+    const float Rin  = (1.0f - t.d.roughness) * fin
+                    + t.d.roughness * thin_avg_fresnel_vk (1.0f / t.eta);
+    float A[3];
+    A[0] = (d > 0.0f && t.sigma_t.x > 0.0f) ? __builtin_expf (-d * t.sigma_t.x)
+                                            : 1.0f;
+    A[1] = (d > 0.0f && t.sigma_t.y > 0.0f) ? __builtin_expf (-d * t.sigma_t.y)
+                                            : 1.0f;
+    A[2] = (d > 0.0f && t.sigma_t.z > 0.0f) ? __builtin_expf (-d * t.sigma_t.z)
+                                            : 1.0f;
+    refl = mk (thin_refl_series_vk (Rout, Tin, Rin, A[0]),
+               thin_refl_series_vk (Rout, Tin, Rin, A[1]),
+               thin_refl_series_vk (Rout, Tin, Rin, A[2]));
+    refr = mk (thin_refr_series_vk (Rout, Tin, Rin, A[0]),
+               thin_refr_series_vk (Rout, Tin, Rin, A[1]),
+               thin_refr_series_vk (Rout, Tin, Rin, A[2]));
+}
+
+/// `ThinLayerLobe::get_diff_trans` (bsdf_thinlayer_impl.h:426-452): the tints of
+/// the energy-compensation cosine lobe, on both sides, over the average travel
+/// `thickness * AVG_INV_COS`.  `Tf/Tb` are the surface's average transmittance
+/// from both sides and `x` balances them for reciprocity.
+inline void thin_diff_trans_vk (const ThinVK& t, Vec3& diff, Vec3& trans)
+{
+#pragma clang fp contract(off)
+    const float af  = thin_avg_fresnel_vk (t.eta);  // ThinFresnel::avgf
+    const float ai  = thin_avg_fresnel_vk (1.0f / t.eta);
+    const float Tf  = 1.0f - af, Tb = 1.0f - ai;
+    const float e2  = t.eta * t.eta;
+    const float x   = Tb * e2 / (Tf + Tb * e2);
+    const float Tout = Tb * (1.0f - x), Tin = Tf * x;
+    const float Rout = 1.0f - Tin, Rin = 1.0f - Tout;
+    const float avgd = t.thickness * kThinAvgInvCos;
+    float A[3];
+    A[0] = __builtin_expf (-avgd * t.sigma_t.x);
+    A[1] = __builtin_expf (-avgd * t.sigma_t.y);
+    A[2] = __builtin_expf (-avgd * t.sigma_t.z);
+    diff  = mk (thin_refl_series_vk (Rout, Tin, Rin, A[0]),
+                thin_refl_series_vk (Rout, Tin, Rin, A[1]),
+                thin_refl_series_vk (Rout, Tin, Rin, A[2]));
+    trans = mk (thin_refr_series_vk (Rout, Tin, Rin, A[0]),
+                thin_refr_series_vk (Rout, Tin, Rin, A[1]),
+                thin_refr_series_vk (Rout, Tin, Rin, A[2]));
+}
+
+/// `Sample::update` (bsdf_impl.h:17-38) with BSDL's own `PDF_MIN` gate -- the
+/// mixture's `cpdf` has to clear 1e-6 to take part, which is stricter than
+/// `mis_update_eval_vk`'s FLT_MIN and is what the CPU's two `update` calls in
+/// `eval_impl` do.
+inline void thin_mis_update_vk (Vec3& w, float& pdf, Vec3 ow, float opdf,
+                                float cpdf)
+{
+    if (cpdf > 1e-6f) {  // BSDL::PDF_MIN
+        opdf *= cpdf;
+        ow = mul (ow, 1.0f / cpdf);
+        float mis;
+        if (opdf == pdf)
+            mis = 0.5f;
+        else if (opdf < pdf)
+            mis = 1.0f - 1.0f / (1.0f + opdf / pdf);
+        else
+            mis = 1.0f / (1.0f + pdf / opdf);
+        w = add (mul (w, 1.0f - mis), mul (ow, mis));
+        pdf += opdf;
+    }
+}
+
+/// `ThinLayerLobe::eval_ec_lobe` (bsdf_thinlayer_impl.h:461-475): the cosine
+/// lobe's contribution at one direction, `Eo |cos| / pi`, tinted by the side the
+/// direction belongs to and weighted by that side's share of the two series.
+inline void thin_ec_lobe_vk (Vec3& w, float& pdf, const Vec3& wi,
+                             const Vec3& diff, const Vec3& trans, float Tprob,
+                             float Eo)
+{
+    const bool  back      = wi.z <= 0.0f;
+    const float side_prob = back ? Tprob : 1.0f - Tprob;
+    if (side_prob == 0.0f)
+        return;
+    const float dpdf = Eo * __builtin_fabsf (wi.z) * kOneOverPi;
+    thin_mis_update_vk (w, pdf, back ? trans : diff, dpdf, side_prob);
+}
+
+/// `ThinMicrofacet::eval(wo, m, wi, ...)` (bsdf_thinlayer_impl.h:207-240): the
+/// scattering weight and pdf for a *given* micro-normal and the two series'
+/// attenuations.  `scale` is the refraction slope scale the caller used to build
+/// `m` (the pdf carries its Jacobian).
+inline bool thin_eval_at_m_vk (const ThinVK& t, const Vec3& wo, const Vec3& m,
+                               const Vec3& wi, const Vec3& refl,
+                               const Vec3& refr, float scale, Vec3& weight,
+                               float& pdf)
+{
+#pragma clang fp contract(off)
+    const bool  isrefl = wi.z > 0.0f;
+    float mx = refl.x, mt_ = refr.x;
+    mx = refl.y > mx ? refl.y : mx;
+    mx = refl.z > mx ? refl.z : mx;
+    mt_ = refr.y > mt_ ? refr.y : mt_;
+    mt_ = refr.z > mt_ ? refr.z : mt_;
+    const float R = mx, T = mt_;
+    const float F = R / bmaxf (R + T, 1.17549435e-38f);
+    const float P = thin_fresnel_prob_vk (t.prob_clamp, isrefl ? F : 1.0f - F);
+    if (P < 1e-6f)
+        return false;
+    const Vec3  wif   = mk (wi.x, wi.y, __builtin_fabsf (wi.z));
+    const float cosNO = wo.z;
+    const float cosNM = m.z;
+    float sin2        = 1.0f - bminf (cosNM * cosNM, 1.0f);
+    sin2              = sin2 > 0.0f ? sin2 : 0.0f;
+    const float sinNM = __builtin_sqrtf (sin2);
+    const float jz    = scale * sinNM;
+    const float tmp   = __builtin_sqrtf (jz * jz + cosNM * cosNM);
+    const float J     = isrefl ? 1.0f : tmp * tmp * tmp / (scale * scale);
+    const float D     = ggx_D_vk (t.d, m);
+    const float G1    = ggx_G1_vk (t.d, wo);
+    const float out   = ggx_G2_G1_vk (t.d, wif, wo) / P;
+    pdf               = G1 * D * J * P / (4.0f * cosNO);
+    weight            = mul (isrefl ? refl : refr, out);
+    return true;
+}
+
+/// `ThinMicrofacet::eval(wo, wi, doreflect, dorefract)` (bsdf_thinlayer_impl.h:
+/// 143-164): pick the micro-normal from the *flipped* half vector, with the
+/// slopes rescaled when the direction is on the transmission side.
+inline bool thin_spec_eval_vk (const ThinVK& t, const Vec3& wo, const Vec3& wi,
+                               Vec3& weight, float& pdf)
+{
+#pragma clang fp contract(off)
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    const Vec3 wif = mk (wi.x, wi.y, __builtin_fabsf (wi.z));
+    Vec3 mt        = add (wo, wif);
+    const float l2 = dot (mt, mt);
+    if (!(l2 > 0.0f))
+        return false;
+    mt = mul (mt, 1.0f / __builtin_sqrtf (l2));
+    const float scale = thin_refr_scale_vk (t, wo.z);
+    const Vec3 m = wi.z > 0.0f ? mt : thin_scale_slopes_vk (mt, 1.0f / scale);
+    if (wi.z == 0.0f || wo.z == 0.0f || dot (m, wo) <= 0.0f
+        || dot (mt, wo) <= 0.0f)
+        return false;
+    Vec3 refl, refr;
+    thin_atten_vk (t, wo, m, refl, refr);
+    return thin_eval_at_m_vk (t, wo, m, wi, refl, refr, scale, weight, pdf);
+}
+
+/// `square_to_unit_disc` (tools.h:532-560), device side: Clarberg's equal-area
+/// quadrant mapping.  `GGXDist::sample` draws its micro-normal through it, and
+/// getting it right matters more than it looks: a different square-to-disk
+/// bijection lands on a different point for the same two random numbers, and on
+/// a near-specular slab (`rough = 0.001` in render-spi-thinlayer) that is a
+/// different reflection of the environment -- the whole image then differs by
+/// sampling noise instead of by the BRDF.
+inline void square_to_unit_disk_vk (float& x, float& y, float randu,
+                                    float randv)
+{
+#pragma clang fp contract(off)
+    const float a = 2.0f * randu - 1.0f, qa = __builtin_fabsf (a);
+    const float b = 2.0f * randv - 1.0f, qb = __builtin_fabsf (b);
+    const float rad = qa > qb ? qa : qb;
+    const float phi = qa > qb ? (qb / qa)
+                              : ((qa == qb) ? 1.0f : 2.0f - qa / qb);
+    x = __builtin_copysignf (rad * fast_cos_quadrant_vk (phi), a);
+    y = __builtin_copysignf (rad * fast_sin_quadrant_vk (phi), b);
+}
+
+/// `GGXDist::sample` (microfacet_tools_impl.h:50-70): Walter's ellipsoidal NDF
+/// draw -- the plain one, not the bounded VNDF the MaterialX lobes use.
+inline Vec3 thin_ggx_sample_vk (const GgxVK& d, const Vec3& wo, float rx,
+                                float ry)
+{
+#pragma clang fp contract(off)
+    const Vec3 V = normalize (mk (d.ax * wo.x, d.ay * wo.y, wo.z));
+    const Vec3 T1 = V.z < 0.9999f ? normalize (mk (V.y, -V.x, 0.0f))
+                                  : mk (1.0f, 0.0f, 0.0f);
+    const Vec3 T2 = cross (T1, V);
+    float px, py;
+    square_to_unit_disk_vk (px, py, rx, ry);
+    const float s   = 0.5f * (1.0f + V.z);
+    const float p2o = s * py + (1.0f - s) * __builtin_sqrtf (1.0f - px * px);
+    float p3        = 1.0f - px * px - p2o * p2o;
+    p3              = p3 > 0.0f ? __builtin_sqrtf (p3) : 0.0f;
+    const Vec3 N = add (add (mul (T1, px), mul (T2, p2o)), mul (V, p3));
+    return normalize (mk (d.ax * N.x, d.ay * N.y, bmaxf (N.z, 0.0f)));
+}
+
+/// `ThinMicrofacet::sample` (bsdf_thinlayer_impl.h:166-196): draw the
+/// micro-normal, split on the pseudo-Fresnel the series imply, then reflect --
+/// negating z for the transmission half.
+inline bool thin_spec_sample_vk (const ThinVK& t, const Vec3& wo, float rx,
+                                 float ry, float rz, Vec3& wi, Vec3& weight,
+                                 float& pdf)
+{
+#pragma clang fp contract(off)
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    const Vec3 m = thin_ggx_sample_vk (t.d, wo, rx, ry);
+    if (dot (wo, m) <= 0.0f)
+        return false;
+    Vec3 refl, refr;
+    thin_atten_vk (t, wo, m, refl, refr);
+    float R = refl.x, T = refr.x;
+    R       = refl.y > R ? refl.y : R;
+    R       = refl.z > R ? refl.z : R;
+    T       = refr.y > T ? refr.y : T;
+    T       = refr.z > T ? refr.z : T;
+    const float F     = R / bmaxf (R + T, 1.17549435e-38f);
+    const float P     = thin_fresnel_prob_vk (t.prob_clamp, F);
+    const bool  isrefl = rz < P;
+    const float scale  = thin_refr_scale_vk (t, wo.z);
+    const Vec3  mt     = isrefl ? m : thin_scale_slopes_vk (m, scale);
+    if (dot (wo, mt) <= 0.0f)
+        return false;
+    const Vec3 wif = add (mul (mt, 2.0f * dot (mt, wo)), mul (wo, -1.0f));
+    wi             = isrefl ? wif : mk (wif.x, wif.y, -wif.z);
+    if ((isrefl && wi.z <= 0.0f) || (!isrefl && wi.z >= 0.0f))
+        return false;
+    return thin_eval_at_m_vk (t, wo, m, wi, refl, refr, scale, weight, pdf);
+}
+
+/// `Sample::stretch` (bsdf_impl.h:40-45).
+inline float thin_stretch_vk (float x, float min, float length)
+{
+    const float q = (x - min) / length;
+    return q < 0.99999994f ? q : 0.99999994f;  // ALMOSTONE
+}
+
+/// `ThinLayerLobe::eval_impl` (bsdf_thinlayer_impl.h:362-385) in world space:
+/// the sphere of directions is the lobe's own frame, so `wo`/`wi` are rotated in,
+/// everything below works on the local pair, and the result is a colour weight.
+inline void thin_eval_vk (VK_GLOBAL const FrameParams* fp,
+                          const ClosureEntryVK& e, const Vec3& wov,
+                          const Vec3& wi, Vec3& weight, float& pdf,
+                          float path_rough)
+{
+#pragma clang fp contract(off)
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    ThinVK t;
+    thin_begin_vk (t, e, wov, path_rough);
+    const Vec3 wo  = mk (dot (t.X, wov), dot (t.Y, wov), dot (t.Z, wov));
+    const Vec3 lwi = mk (dot (t.X, wi), dot (t.Y, wi), dot (t.Z, wi));
+    if (!(wo.z > 0.0f) || lwi.z == 0.0f)
+        return;
+    Vec3 diff, trans;
+    thin_diff_trans_vk (t, diff, trans);
+    float R = diff.x, T = trans.x;
+    R       = diff.y > R ? diff.y : R;
+    R       = diff.z > R ? diff.z : R;
+    T       = trans.y > T ? trans.y : T;
+    T       = trans.z > T ? trans.z : T;
+    const float Tprob = T / bmaxf (R + T, 1.17549435e-38f);
+    const float Eo    = thin_eo_vk (fp, t.d.roughness,
+                                    thin_fresnel_index_vk (t.eta),
+                                    vk_clampf (wo.z, 0.0f, 1.0f));
+    const float PE    = Eo;  // `both`: the wrapper always asks for refl + refr
+    Vec3  w = mk (0.0f, 0.0f, 0.0f);
+    float p = 0.0f;
+    Vec3  sw;
+    float sp;
+    thin_spec_eval_vk (t, wo, lwi, sw, sp);
+    thin_mis_update_vk (w, p, sw, sp, 1.0f - PE);
+    thin_ec_lobe_vk (w, p, lwi, diff, trans, Tprob, Eo);
+    weight = mulv (w, lwi.z > 0.0f ? t.refl_tint : t.refr_tint);
+    pdf    = p;
+}
+
+/// `ThinLayerLobe::sample_impl` (bsdf_thinlayer_impl.h:387-424): draw the
+/// specular half with probability `1 - PE`, else the cosine lobe, and MIS-fold
+/// the other one in.  The returned roughness is the lobe's own for a
+/// transmission side (`sum_max(rough, rough, 1)`), which is what widens the
+/// *next* bounce's lobe through `regularize_roughness`.
+inline bool thin_sample_vk (VK_GLOBAL const FrameParams* fp,
+                            const ClosureEntryVK& e, const Vec3& wov, float rx,
+                            float ry, float rz, Vec3& wi, Vec3& weight,
+                            float& pdf, float& lobe_rough, float path_rough)
+{
+#pragma clang fp contract(off)
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    ThinVK t;
+    thin_begin_vk (t, e, wov, path_rough);
+    const Vec3 wo = mk (dot (t.X, wov), dot (t.Y, wov), dot (t.Z, wov));
+    if (!(wo.z > 0.0f))
+        return false;
+    Vec3 diff, trans;
+    thin_diff_trans_vk (t, diff, trans);
+    float R = diff.x, T = trans.x;
+    R       = diff.y > R ? diff.y : R;
+    R       = diff.z > R ? diff.z : R;
+    T       = trans.y > T ? trans.y : T;
+    T       = trans.z > T ? trans.z : T;
+    const float Tprob = T / bmaxf (R + T, 1.17549435e-38f);
+    const float Eo    = thin_eo_vk (fp, t.d.roughness,
+                                    thin_fresnel_index_vk (t.eta),
+                                    vk_clampf (wo.z, 0.0f, 1.0f));
+    const float PE    = bminf (Eo, 0.99999994f);  // `stretch` divides by 1 - PE
+    Vec3  w = mk (0.0f, 0.0f, 0.0f);
+    float p = 0.0f;
+    Vec3  lwi;
+    Vec3  sw;
+    float sp;
+    if (rx < 1.0f - PE) {
+        const float ux = thin_stretch_vk (rx, 0.0f, 1.0f - PE);
+        if (!thin_spec_sample_vk (t, wo, ux, ry, rz, lwi, sw, sp))
+            return false;
+        thin_mis_update_vk (w, p, sw, sp, 1.0f - PE);
+        thin_ec_lobe_vk (w, p, lwi, diff, trans, Tprob, Eo);
+    } else {
+        const float ux  = thin_stretch_vk (rx, 1.0f - PE, PE);
+        const bool  back = rz >= Tprob;  // the wrapper always allows refraction
+        const Vec3  l    = cos_hemisphere_local_vk (ux, ry);
+        lwi              = back ? mk (l.x, l.y, -l.z) : l;
+        thin_ec_lobe_vk (w, p, lwi, diff, trans, Tprob, Eo);
+        thin_spec_eval_vk (t, wo, lwi, sw, sp);
+        thin_mis_update_vk (w, p, sw, sp, 1.0f - PE);
+    }
+    const float cosNI = lwi.z;
+    weight            = mulv (w, cosNI > 0.0f ? t.refl_tint : t.refr_tint);
+    pdf               = p;
+    wi = add (add (mul (t.X, lwi.x), mul (t.Y, lwi.y)), mul (t.Z, lwi.z));
+    // `sum_max(roughness, cosNI < 0 ? roughness : 0, 1.0)`
+    const float a = t.d.roughness;
+    const float b = cosNI < 0.0f ? t.d.roughness : 0.0f;
+    const float hi = a > b ? a : b, lo = a > b ? b : a;
+    lobe_rough     = hi + (1.0f - hi) * lo;
+    return true;
+}
+
+
 /// One component's `eval(wo, wi)` -- weight already multiplied by the
 /// component's branch weight, plus its solid-angle pdf.  `n` is the shading
 /// normal the diffuse lobe is defined on (testrender's DiffuseParams.N stores
@@ -4277,6 +4924,16 @@ inline Vec3 component_eval (VK_GLOBAL const FrameParams* fp,
             Vec3 lw;
             float lp = 0.0f;
             burley_eval_vk (e, wov, wi, lw, lp);
+            pdf = lp;
+            return mulv (e.w, lw);
+        }
+        if (e.id == SPI_THINLAYER_ID_VK) {
+            // `SpiThinLayer::eval` (shading.cpp:120-125): a colour weight, both
+            // halves plus the energy-compensation cosine lobe, all inside the
+            // lobe's own frame.
+            Vec3 lw;
+            float lp = 0.0f;
+            thin_eval_vk (fp, e, wov, wi, lw, lp, path_rough);
             pdf = lp;
             return mulv (e.w, lw);
         }
@@ -4475,6 +5132,18 @@ inline int lobe_sample_vk (VK_GLOBAL const FrameParams* fp,
         if (e.id == MX_BURLEY_DIFFUSE_ID_VK) {
             burley_sample_vk (e, wov, u1, ry, wi, sw, spdf);
             lobe_rough = 1.0f;  // `Base(lobe, N, 1.0f, ...)`
+            return 1;
+        }
+        if (e.id == SPI_THINLAYER_ID_VK) {
+            // `SpiThinLayer::sample`: the mixture of the micro-facet draw and the
+            // cosine lobe the series leaves behind, then the tint.  Its
+            // roughness is the lobe's own (widened for a transmission side),
+            // not a constant: that is what `regularize_roughness` reads next.
+            float lr = 0.0f;
+            if (!thin_sample_vk (fp, e, wov, u1, ry, rz, wi, sw, spdf, lr,
+                                 path_rough))
+                return 0;
+            lobe_rough = lr;
             return 1;
         }
     }

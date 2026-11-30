@@ -90,13 +90,14 @@ static const int kMediumStride     = 9;
 /// glass material needs one or two.  The device used to keep exactly two.
 ///
 /// One slot is `ClosureEntryVK` plus the pick probability
-/// `CompositeBSDF::prepare` derives from it: 33 floats (w(3), N(3), eta, U(3),
+/// `CompositeBSDF::prepare` derives from it: 39 floats (w(3), N(3), eta, U(3),
 /// xalpha, yalpha, exponent, sigma, ior(3), ext(3), refl_tint(3), refr_tint(3),
-/// albedo(3), pick) and 5 ints (id, refract, mode, backside, off).  The
+/// albedo(3), pick, and the SPI thin layer's thickness, prob_clamp, anisotropy
+/// and sigma_t(3)) and 5 ints (id, refract, mode, backside, off).  The
 /// `off` is the closure node's arena offset, which fits in an int because it is
 /// relative to the ShadeBlock pool.
 static const int kClosureSlots      = 8;
-static const int kClosureSlotFloats = 33;
+static const int kClosureSlotFloats = 39;
 static const int kClosureSlotInts   = 5;
 
 struct Vec3 {
@@ -464,6 +465,16 @@ struct FrameParams {
     /// read for `Ct != 0` (bsdf_dielectric_impl.h:266-276).
     float mx_dielec_bothfront[32 * 16 * 16];
     float mx_dielec_bothback[32 * 16 * 16];
+    /// `spi::Thinlayer`'s energy-compensation table, same layout again (32
+    /// fresnel rows, 16 roughness rows, 16 cosines) and uploaded from
+    /// `BSDL/SPI/bsdf_thinlayer_luts.h`.  `ThinLayerLobe` puts whatever energy
+    /// the micro-facet series does not return into a cosine lobe of weight
+    /// `Eo = Emiss_eval(cosNO)` (bsdf_thinlayer_impl.h:355-360), so the table is
+    /// what keeps the thin layer's albedo at one.  Same reasoning as `mx_energy`
+    /// for keeping it in the buffer: a dynamic index into a module-scope array
+    /// is an `OpPtrAccessChain` on a private alloca, which Intel's compiler
+    /// aborts on.
+    float tl_energy[32 * 16 * 16];
     /// The medium stack (testrender/shading.h:458-725), one per pixel -- a
     /// wavefront path crosses one surface per wave, so the stack has to live in
     /// the frame buffer instead of a local.  Layout, all `npix`-long arrays:

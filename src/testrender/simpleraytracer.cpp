@@ -26,6 +26,10 @@ namespace pugi = OIIO::pugi;
 // DielectricReflFront::get_energy() -- the dielectric energy table, baked into
 // BSDL/MTX/bsdf_dielectric_reflfront_luts.h the same way.
 #    include <BSDL/MTX/bsdf_dielectric_impl.h>
+// Thinlayer::get_energy() -- the SPI thin-layer's Eo curve, baked into
+// BSDL/SPI/bsdf_thinlayer_luts.h (the device kernel interpolates the same
+// bytes out of FrameParams::tl_energy).
+#    include <BSDL/SPI/bsdf_thinlayer_impl.h>
 #endif
 
 #include <chrono>
@@ -2482,6 +2486,12 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     std::memcpy(fp.mx_dielec_bothback,
                 bsdl::mtx::DielectricBothBack::get_energy().data,
                 sizeof(fp.mx_dielec_bothback));
+    // `ThinLayerLobe`'s `Eo` curve (bsdf_thinlayer_impl.h:355-360): the energy
+    // the slab's micro-facet series cannot return, which the lobe hands to its
+    // cosine term.  Same baked table the CPU interpolates, same reason for
+    // riding in the frame parameters.
+    std::memcpy(fp.tl_energy, bsdl::spi::Thinlayer::get_energy().data,
+                sizeof(fp.tl_energy));
     fp.lightprim_offset  = (long long)lp_off;
     fp.num_lightprims    = (int)lp_count;
     fp.area_offset       = (long long)area_off;
