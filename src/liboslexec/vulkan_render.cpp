@@ -1670,11 +1670,14 @@ inline Vec3 uniform_hemisphere_local_vk (float randu, float randv)
 // ---------------------------------------------------------------------------
 //
 // testrender turns this closure into BSDL's `mtx::SheenLobe`
-// (bsdf_sheen_impl.h:19-84): the Conty-Kulla production sheen microfacet.  Its
-// distribution, its shadowing term and even its albedo fit are analytic
-// (bsdf_sheen_impl.h:90-202), so nothing has to be tabulated; only the Zeltner
-// variant (mode 1) reads LTC/energy tables, and no scene asks for it -- the
-// shader's `sheen_bsdf(N, albedo, roughness)` leaves `mode` at 0.
+// (bsdf_sheen_impl.h:19-84) with one of two distributions, chosen by the
+// closure's `mode` parameter.  Mode 0 (the default) is the Conty-Kulla
+// production sheen microfacet, whose distribution, shadowing term and albedo fit
+// are all analytic (bsdf_sheen_impl.h:90-202).  Mode 1 is `ZeltnerBurleySheen`,
+// a linearly-transformed cosine (bsdf_sheen_impl.h:204-353) that needs the 32x32
+// LTC coefficient table -- `FrameParams::sheen_ltc` -- for its (A, B, R) triple
+// and for its albedo (the table's R channel).  `render-mx-sheen` asks for both:
+// its shader picks mode 1 on the half of the sphere where `N.x < 0`.
 //
 // The lobe is defined in the *visible normal* frame, and the CPU reports
 // `Base::roughness()` -- the regularised roughness -- as its path roughness.
@@ -1693,6 +1696,177 @@ sheen_alpha_vk (const ClosureEntryVK& p, float path_rough)
     r = 1.0f - (1.0f - r) * (1.0f - path_rough);
     // ContyKullaDist<false>::MIN_ROUGHNESS.
     return r > 0.06f ? r : 0.06f;
+}
+
+/// `Base::roughness()` -- the *regularised* roughness the lobe reports as its
+/// path roughness (`SheenLobe::sample_impl`'s `s.roughness = Base::roughness()`,
+/// bsdf_sheen_impl.h:65 / :82).  It is not `sheen_alpha_vk()`: the Conty
+/// distribution floors it at 0.06 and the Zeltner one takes its square root.
+inline float
+sheen_reg_rough_vk (const ClosureEntryVK& p, float path_rough)
+{
+    float r = p.xalpha;
+    if (r < 0.0f)
+        r = 0.0f;
+    if (r > 1.0f)
+        r = 1.0f;
+    return 1.0f - (1.0f - r) * (1.0f - path_rough);
+}
+
+/// `ZeltnerBurleySheen`'s roughness (`SheenLobe::sheen_alpha`, so the *square
+/// root* path, with `ZeltnerBurleySheen::MIN_ROUGHNESS` = 0.02 while LTC
+/// sampling is on -- bsdf_sheen_decl.h's
+/// `MIN_ROUGHNESS = LTC_SAMPLING ? 0.02f : 0.0f`).
+inline float
+sheen_zeltner_alpha_vk (float r_in, float path_rough)
+{
+#pragma clang fp contract(off)
+    float r = r_in < 0.0f ? 0.0f : (r_in > 1.0f ? 1.0f : r_in);
+    r       = 1.0f - (1.0f - r) * (1.0f - path_rough);
+    r       = __builtin_sqrtf (r);
+    return r > 0.02f ? r : 0.02f;
+}
+
+/// `ZeltnerBurleySheen::fetch_coeffs`, table branch (bsdf_sheen_impl.h:320-341):
+/// bilinear interpolation of (A, B, R) over (roughness row, cosine column) in the
+/// 32x32 table `FrameParams::sheen_ltc` carries.  `FITTED_LTC` is off in BSDL,
+/// so this table *is* what the CPU reads -- the Stephen Hill fit that would
+/// avoid it changes the look, and its own comment says so.
+inline Vec3
+sheen_ltc_vk (VK_GLOBAL const FrameParams* fp, float cosNO, float roughness)
+{
+#pragma clang fp contract(off)
+    // CLAMP to ALMOSTONE (config.h:43) before scaling, so cosNO == 1 lands on
+    // the last column instead of one past it.
+    const float row = vk_clampf (roughness, 0.0f, 0.999999940395355224609375f)
+                      * 31.0f;
+    const float col = vk_clampf (cosNO, 0.0f, 0.999999940395355224609375f)
+                      * 31.0f;
+    const float r0 = __builtin_floorf (row);
+    const float c0 = __builtin_floorf (col);
+    const float rf = row - r0;
+    const float cf = col - c0;
+    const int ri   = (int)r0;
+    const int ci   = (int)c0;
+    const int o1   = (ri * 32 + ci) * 3;
+    const int o2   = o1 + 3;              // (ri,   ci+1)
+    const int o3   = o1 + 32 * 3;         // (ri+1, ci)
+    const int o4   = o3 + 3;              // (ri+1, ci+1)
+    // LERP(rf, LERP(cf, v1, v2), LERP(cf, v3, v4)) with tools.h:113-117's
+    // `(1 - f) * a + f * b`.
+    Vec3 c;
+    float lo, hi;
+    lo = (1.0f - cf) * fp->sheen_ltc[o1] + cf * fp->sheen_ltc[o2];
+    hi = (1.0f - cf) * fp->sheen_ltc[o3] + cf * fp->sheen_ltc[o4];
+    c.x = (1.0f - rf) * lo + rf * hi;
+    lo  = (1.0f - cf) * fp->sheen_ltc[o1 + 1] + cf * fp->sheen_ltc[o2 + 1];
+    hi  = (1.0f - cf) * fp->sheen_ltc[o3 + 1] + cf * fp->sheen_ltc[o4 + 1];
+    c.y = (1.0f - rf) * lo + rf * hi;
+    lo  = (1.0f - cf) * fp->sheen_ltc[o1 + 2] + cf * fp->sheen_ltc[o2 + 2];
+    hi  = (1.0f - cf) * fp->sheen_ltc[o3 + 2] + cf * fp->sheen_ltc[o4 + 2];
+    c.z = (1.0f - rf) * lo + rf * hi;
+    return c;
+}
+
+/// `ZeltnerBurleySheen::eval(wo, wi, ltc)` (bsdf_sheen_impl.h:219-259) with
+/// `LTC_SAMPLING` on.  The weight is the table's R (the closure is purely
+/// reflective, `F = 1`, and the LTC's normalisation is already in the pdf), the
+/// pdf is the Jacobian of the cosine draw carried through `M^{-1}`:
+///
+///     wi_orig  = (A * wi.x + B * wi.z, A * wi.y, wi.z)
+///     jacobian = (A / |wi_orig|^2)^2
+///     pdf      = jacobian * max(wi_orig.z, 0) / pi
+///
+/// All in the lobe frame, which is the visible-normal frame.
+inline bool
+sheen_zeltner_weight_vk (const Vec3& ltc, float lx, float ly, float lz,
+                         float& r_coeff, float& pdf)
+{
+#pragma clang fp contract(off)
+    const float a_inv = ltc.x, b_inv = ltc.y;
+    r_coeff           = ltc.z;
+    const float ox    = a_inv * lx + b_inv * lz;
+    const float oy    = a_inv * ly;
+    const float len2  = ox * ox + oy * oy + lz * lz;
+    if (!(len2 > 0.0f))
+        return false;
+    const float t        = a_inv / len2;
+    const float jacobian = t * t;
+    // `max(wi_orig.z, 0)`: wi_orig.z is wi.z, the third component.
+    const float cz = lz > 0.0f ? lz : 0.0f;
+    pdf            = jacobian * cz * 0.31830988618f;
+    return pdf > 1.17549435e-38f;  // FLOAT_MIN
+}
+
+/// `SheenLobe::eval_impl` (bsdf_sheen_impl.h:51-67) with `ZeltnerBurleySheen`
+/// underneath, for `sheen_bsdf(..., "mode", 1)`.
+inline void
+sheen_zeltner_eval_vk (VK_GLOBAL const FrameParams* fp, const ClosureEntryVK& p,
+                       const Vec3& wo, const Vec3& wi, float path_rough,
+                       Vec3& weight, float& pdf)
+{
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    Vec3 N = visible_normal_vk (wo, p.N);
+    Vec3 u, v;
+    pixar_frame (N, u, v);
+    const float woZ = dot (N, wo);
+    const float wiZ = dot (N, wi);
+    // `is_reflection = cosNI > 0 && cosNO >= 0`, `do_self` needs a front face;
+    // `ZeltnerBurleySheen::eval` bails on `wi.z <= 0` on its own.
+    if (!(wiZ > 0.0f) || !(woZ >= 0.0f) || p.backside)
+        return;
+    const Vec3 ltc = sheen_ltc_vk (fp,
+                                   woZ < 0.0f ? 0.0f : (woZ > 1.0f ? 1.0f : woZ),
+                                   sheen_zeltner_alpha_vk (p.xalpha,
+                                                          path_rough));
+    float r_coeff = 0.0f;
+    if (!sheen_zeltner_weight_vk (ltc, dot (u, wi), dot (v, wi), wiZ, r_coeff,
+                                  pdf))
+        return;
+    weight = mul (p.albedo_tint, r_coeff);
+}
+
+/// `SheenLobe::sample_impl` (bsdf_sheen_impl.h:71-84) with
+/// `ZeltnerBurleySheen::sample` (bsdf_sheen_impl.h:262-281): draw a cosine
+/// direction in the lobe frame, carry it through `M` (`wi = (c.x - c.z * B,
+/// c.y, A * c.z)`), normalise, then evaluate the LTC at it -- which `sample` does
+/// by calling `eval(wo, wi, ltc)` with the coefficients it already fetched.
+inline void
+sheen_zeltner_sample_vk (VK_GLOBAL const FrameParams* fp,
+                         const ClosureEntryVK& p, const Vec3& wo, float rx,
+                         float ry, float path_rough, Vec3& wi, Vec3& weight,
+                         float& pdf)
+{
+    weight = mk (0.0f, 0.0f, 0.0f);
+    pdf    = 0.0f;
+    if (p.backside)
+        return;
+    Vec3 N = visible_normal_vk (wo, p.N);
+    Vec3 u, v;
+    pixar_frame (N, u, v);
+    const float woZ = dot (N, wo);
+    if (!(woZ >= 0.0f))
+        return;
+    const Vec3 ltc = sheen_ltc_vk (fp,
+                                   woZ < 0.0f ? 0.0f : (woZ > 1.0f ? 1.0f : woZ),
+                                   sheen_zeltner_alpha_vk (p.xalpha,
+                                                          path_rough));
+    // `Sampling::sample_cosine_hemisphere` (sampling.h:92-100) in the lobe frame.
+    to_unit_disk_vk (rx, ry);
+    float cz = __builtin_sqrtf (1.0f - rx * rx - ry * ry);
+    if (cz < 0.0f)
+        cz = 0.0f;
+    Vec3 l = mk (rx - cz * ltc.y, ry, ltc.x * cz);
+    const float len = __builtin_sqrtf (dot (l, l));
+    if (!(len > 0.0f))
+        return;
+    l  = mul (l, 1.0f / len);
+    wi = add (add (mul (u, l.x), mul (v, l.y)), mul (N, l.z));
+    float r_coeff = 0.0f;
+    if (!sheen_zeltner_weight_vk (ltc, l.x, l.y, l.z, r_coeff, pdf))
+        return;
+    weight = mul (p.albedo_tint, r_coeff);
 }
 
 /// `ContyKullaSheenMTX::albedo` (bsdf_sheen_impl.h:189-202): MaterialX's rational
@@ -1716,13 +1890,42 @@ sheen_albedo_fit_vk (float cosNO, float a)
     return r;
 }
 
-/// `SheenLobe::eval_impl` (bsdf_sheen_impl.h:51-67) with the Conty-Kulla
-/// distribution underneath: `SheenMicrofacet::eval` (bsdf_sheen_impl.h:153-170)
-/// with `ContyKullaDist<false>` (D at :90-99, the Dassault-Systemes G2 at :146-151).
-inline void
-sheen_eval_vk (const ClosureEntryVK& p, const Vec3& wo, const Vec3& wi,
-               float path_rough, Vec3& weight, float& pdf)
+/// `SheenLobe`'s `1 - Emiss` factor, i.e. `albedo_impl()` (bsdf_sheen_decl.h:44)
+/// divided by the tint: `Emiss = 1 - min(albedo(cosNO) * tint.max(), 1)`
+/// (bsdf_sheen_impl.h:38-47).  Mode 0 takes MaterialX's rational fit for
+/// `albedo`, mode 1 the LTC table's R (`LTC_ALBEDO`, bsdf_sheen_impl.h:344-353).
+/// `cosNO` must already be the clamped cosine against the visible normal.
+inline float
+sheen_albedo_vk (VK_GLOBAL const FrameParams* fp, int mode, float cosNO,
+                 float rough_in, float path_rough)
 {
+#pragma clang fp contract(off)
+    if (mode == 1)
+        return sheen_ltc_vk (fp, cosNO,
+                             sheen_zeltner_alpha_vk (rough_in, path_rough))
+            .z;
+    // Mode 0's alpha: the same clamp + regularise, floored by
+    // `ContyKullaDist<false>::MIN_ROUGHNESS`.
+    float r = rough_in < 0.0f ? 0.0f : (rough_in > 1.0f ? 1.0f : rough_in);
+    r       = 1.0f - (1.0f - r) * (1.0f - path_rough);
+    return sheen_albedo_fit_vk (cosNO, r > 0.06f ? r : 0.06f);
+}
+
+/// `SheenLobe::eval_impl` (bsdf_sheen_impl.h:51-67).  Dispatches on the closure's
+/// `mode`: 0 is the Conty-Kulla lobe below (`SheenMicrofacet::eval`,
+/// bsdf_sheen_impl.h:153-170, with `ContyKullaDist<false>`: D at :90-99, the
+/// Dassault-Systemes G2 at :146-151), 1 the Zeltner LTC lobe above.
+/// `sheen_bsdf`'s `mode` parameter defaults to 0, and
+/// `render-mx-sheen` asks for both on the two halves of one sphere.
+inline void
+sheen_eval_vk (VK_GLOBAL const FrameParams* fp, const ClosureEntryVK& p,
+               const Vec3& wo, const Vec3& wi, float path_rough, Vec3& weight,
+               float& pdf)
+{
+    if (p.mode == 1) {
+        sheen_zeltner_eval_vk (fp, p, wo, wi, path_rough, weight, pdf);
+        return;
+    }
     weight = mk (0.0f, 0.0f, 0.0f);
     pdf    = 0.0f;
     Vec3 N = visible_normal_vk (wo, p.N);
@@ -1767,11 +1970,18 @@ sheen_eval_vk (const ClosureEntryVK& p, const Vec3& wo, const Vec3& wi,
 
 /// `SheenLobe::sample_impl`: a uniform-hemisphere draw about the visible normal,
 /// then the full BRDF at that direction (the lobe's pdf *is* the uniform one,
-/// `SheenMicrofacet::eval`).
+/// `SheenMicrofacet::eval`).  Mode 1 draws through the LTC instead
+/// (`ZeltnerBurleySheen::sample`).
 inline void
-sheen_sample_vk (const ClosureEntryVK& p, const Vec3& wo, float rx, float ry,
-                 float path_rough, Vec3& wi, Vec3& weight, float& pdf)
+sheen_sample_vk (VK_GLOBAL const FrameParams* fp, const ClosureEntryVK& p,
+                 const Vec3& wo, float rx, float ry, float path_rough,
+                 Vec3& wi, Vec3& weight, float& pdf)
 {
+    if (p.mode == 1) {
+        sheen_zeltner_sample_vk (fp, p, wo, rx, ry, path_rough, wi, weight,
+                                 pdf);
+        return;
+    }
     weight = mk (0.0f, 0.0f, 0.0f);
     pdf    = 0.0f;
     if (p.backside)
@@ -1781,7 +1991,7 @@ sheen_sample_vk (const ClosureEntryVK& p, const Vec3& wo, float rx, float ry,
     pixar_frame (N, u, v);
     Vec3 l = uniform_hemisphere_local_vk (rx, ry);
     wi     = add (add (mul (u, l.x), mul (v, l.y)), mul (N, l.z));
-    sheen_eval_vk (p, wo, wi, path_rough, weight, pdf);
+    sheen_eval_vk (fp, p, wo, wi, path_rough, weight, pdf);
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,11 +2106,11 @@ static const int MX_OREN_NAYAR_DIFFUSE_ID_VK = 15;
 /// two only coincide when a shader leaves `Cs` at one.
 static const int MX_BURLEY_DIFFUSE_ID_VK = 16;
 
-/// `sheen_bsdf` (shading.h:46, MX_SHEEN_ID): BSDL's `mtx::SheenLobe`, the
-/// Conty-Kulla production sheen BRDF (`bsdf_sheen_impl.h:90-202`).  Default mode
-/// is Conty-Kulla (alpha 0), whose distribution, shadowing term and albedo fit
-/// are all analytic -- the Zeltner variant (mode 1) needs the 32x32 LTC table
-/// and is not modelled, so its mode falls back to the same lobe.
+/// `sheen_bsdf` (shading.h:46, MX_SHEEN_ID): BSDL's `mtx::SheenLobe`, which
+/// picks its distribution from the closure's `mode`.  Mode 0 is the Conty-Kulla
+/// production sheen BRDF (`bsdf_sheen_impl.h:90-202`), all analytic; mode 1 is
+/// `ZeltnerBurleySheen`, the LTC sheen that reads the 32x32 coefficient table
+/// carried in `FrameParams::sheen_ltc` (`bsdf_sheen_impl.h:204-353`).
 static const int MX_SHEEN_ID_VK = 23;
 
 /// `generalized_schlick_bsdf` (closure id 19).  Same GGX + bounded-VNDF body as
@@ -3126,18 +3336,15 @@ inline Vec3 layer_alpha_vk (VK_GLOBAL ShaderGlobals* sg,
                         mx = tint.y;
                     if (tint.z > mx)
                         mx = tint.z;
-                    // `Base(...)`'s roughness, i.e. sheen_alpha_vk's
-                    // clamp + regularize + ContyKullaDist's floor.
-                    float r = *(VK_GLOBAL const float*)(node + 48);
-                    r       = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
-                    r       = 1.0f - (1.0f - r) * (1.0f - path_rough);
-                    if (!(r > 0.06f))
-                        r = 0.06f;
+                    const int mode = *(VK_GLOBAL const int*)(node + 52);
+                    const float rough_in = *(VK_GLOBAL const float*)(node + 48);
                     const Vec3 N = visible_normal_vk (
                         wo, load_vec ((GlobalCVec3)(node + 24)));
                     float cosNO = dot (N, wo);
                     cosNO = cosNO < 0.0f ? 0.0f : (cosNO > 1.0f ? 1.0f : cosNO);
-                    float k = sheen_albedo_fit_vk (cosNO, r) * mx;
+                    float k = sheen_albedo_vk (fp, mode, cosNO, rough_in,
+                                               path_rough)
+                              * mx;
                     if (k > 1.0f)
                         k = 1.0f;
                     a = mul (load_vec ((GlobalCVec3)(node + 4)), k);
@@ -4183,13 +4390,13 @@ inline Vec3 closure_entry_albedo (VK_GLOBAL const FrameParams* fp,
             const Vec3 N     = visible_normal_vk (wo, e.N);
             float cosNO      = dot (N, wo);
             cosNO            = cosNO < 0.0f ? 0.0f : (cosNO > 1.0f ? 1.0f : cosNO);
-            const float a    = sheen_alpha_vk (e, path_rough);
             float mx         = e.albedo_tint.x;
             if (e.albedo_tint.y > mx)
                 mx = e.albedo_tint.y;
             if (e.albedo_tint.z > mx)
                 mx = e.albedo_tint.z;
-            float k = sheen_albedo_fit_vk (cosNO, a) * mx;
+            float k = sheen_albedo_vk (fp, e.mode, cosNO, e.xalpha, path_rough)
+                      * mx;
             if (k > 1.0f)
                 k = 1.0f;
             return mulv (e.w, mul (e.albedo_tint, k));
@@ -4908,7 +5115,7 @@ inline Vec3 component_eval (VK_GLOBAL const FrameParams* fp,
         if (e.id == MX_SHEEN_ID_VK) {
             Vec3 lw;
             float lp = 0.0f;
-            sheen_eval_vk (e, wov, wi, path_rough, lw, lp);
+            sheen_eval_vk (fp, e, wov, wi, path_rough, lw, lp);
             pdf = lp;
             return mulv (e.w, lw);
         }
@@ -5119,8 +5326,9 @@ inline int lobe_sample_vk (VK_GLOBAL const FrameParams* fp,
         // module builder maps their ids onto kClosureSetAll, so only the `_all`
         // kernels carry them (see closure_entry_albedo).
         if (e.id == MX_SHEEN_ID_VK) {
-            sheen_sample_vk (e, wov, u1, ry, path_rough, wi, sw, spdf);
-            lobe_rough = sheen_alpha_vk (e, path_rough);
+            sheen_sample_vk (fp, e, wov, u1, ry, path_rough, wi, sw, spdf);
+            // `Base::roughness()`, not the distribution's floored alpha
+            lobe_rough = sheen_reg_rough_vk (e, path_rough);
             return 1;
         }
         if (e.id == MX_OREN_NAYAR_DIFFUSE_ID_VK) {

@@ -30,6 +30,10 @@ namespace pugi = OIIO::pugi;
 // BSDL/SPI/bsdf_thinlayer_luts.h (the device kernel interpolates the same
 // bytes out of FrameParams::tl_energy).
 #    include <BSDL/SPI/bsdf_thinlayer_impl.h>
+// ZeltnerBurleySheen::param_ptr() -- the Zeltner sheen's 32x32 LTC coefficient
+// table, which bsdf_sheen_impl.h pulls in from bsdf_zeltnersheen_param.h (the
+// device kernel interpolates the same bytes out of FrameParams::sheen_ltc).
+#    include <BSDL/MTX/bsdf_sheen_impl.h>
 #endif
 
 #include <chrono>
@@ -2492,6 +2496,14 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     // riding in the frame parameters.
     std::memcpy(fp.tl_energy, bsdl::spi::Thinlayer::get_energy().data,
                 sizeof(fp.tl_energy));
+    // The Zeltner sheen's LTC coefficients (bsdf_sheen_impl.h:320-341 reads
+    // them for `mode 1`, and its `LTC_ALBEDO` takes the R channel as the lobe's
+    // directional albedo).  The table is a plain `[32][32]` of (A, B, R) floats,
+    // so it copies straight across; the kernel interpolates it exactly the
+    // way `fetch_coeffs` does.
+    std::memcpy(fp.sheen_ltc,
+                (const float*)bsdl::mtx::ZeltnerBurleySheen::param_ptr(),
+                sizeof(fp.sheen_ltc));
     fp.lightprim_offset  = (long long)lp_off;
     fp.num_lightprims    = (int)lp_count;
     fp.area_offset       = (long long)area_off;

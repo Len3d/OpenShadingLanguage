@@ -475,6 +475,17 @@ struct FrameParams {
     /// is an `OpPtrAccessChain` on a private alloca, which Intel's compiler
     /// aborts on.
     float tl_energy[32 * 16 * 16];
+    /// `mtx::ZeltnerBurleySheen`'s LTC coefficient table (its `Param`,
+    /// `bsdf_zeltnersheen_param.h`): 32 roughness rows of 32 cosines, each a
+    /// (A, B, R) triple -- 12 KB.  This is the table `fetch_coeffs`
+    /// (bsdf_sheen_impl.h:320-341) bilinearly interpolates for the Zeltner
+    /// sheen (`sheen_bsdf(..., "mode", 1)`); its R channel doubles as that
+    /// lobe's directional albedo, so it is also what its `Emiss` / `filter_o`
+    /// are built from.  Uploaded by testrender straight from BSDL.  It lives in
+    /// the frame parameters for the same reason `mx_energy` does: a dynamic
+    /// index into a module-scope array becomes a private-alloca access chain,
+    /// which Intel's compiler aborts on at pipeline creation.
+    float sheen_ltc[32 * 32 * 3];
     /// The medium stack (testrender/shading.h:458-725), one per pixel -- a
     /// wavefront path crosses one surface per wave, so the stack has to live in
     /// the frame buffer instead of a local.  Layout, all `npix`-long arrays:
