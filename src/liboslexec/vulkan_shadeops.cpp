@@ -488,18 +488,56 @@ osl_allocate_closure_component(GlobalPtr sg_, int id, int size)
 // Closure multiplication by a color
 // ---------------------------------------------------------------------------
 
+/// A closure tree scaled by a weight.  The CPU's `ClosureMul` layout (id at 0,
+/// Color3 weight at +4, child pointer at +16) with an arena *offset* where the
+/// pointer would be -- the same trick the ADD node below uses, and the only
+/// shape clspv can compile.
+struct ClosureMulVK {
+    int id;
+    Vec3 weight;        // 12 bytes at +4, so the child lands at +16
+    long long closure;  // arena offset, not a pointer
+};
+static_assert(sizeof(ClosureMulVK) == 24, "mul node keeps the CPU layout");
+
+/// Lay a MUL node down and publish it as the arena root.  `arena_bump()`
+/// assumes allocations are multiples of 16, so 24 bytes are rounded to 32.
+/// The weight is passed as three scalars rather than a `Vec3&`: binding a
+/// reference into the storage buffer is exactly what the component alloter
+/// avoids above.
+static GlobalPtr
+closure_mul_allot(GlobalPtr sg, GlobalPtr a, float wx, float wy, float wz)
+{
+    long long off      = 0;
+    GlobalPtr p        = arena_bump(sg, (24 + 15) & ~15ll, &off);
+    ClosureMulVK* node = (ClosureMulVK*)p;
+    node->id           = kClosureMulID;
+    node->weight.x     = wx;
+    node->weight.y     = wy;
+    node->weight.z     = wz;
+    node->closure      = (long long)((GlobalPtr)a - ((GlobalPtr)sg + kOffPool));
+    arena_set_root(sg, off);
+    return p;
+}
+
 /// Scale a closure tree by a color.
 ///
 /// Mirrors osl_mul_closure_color() in src/testrender/cuda/rend_lib.cu, except
 /// that the CUDA version pushes a ClosureMul node holding a pointer to the
 /// subtree.  A node like that is a pointer stored in memory, which is the one
-/// thing clspv cannot compile (see the arena comment above), so multiplication
-/// folds into the component's own weight instead: a single component keeps its
-/// id and gets weight *= color, which is exactly what a MUL node means to an
-/// evaluator.
+/// thing clspv cannot compile (see the arena comment above), so the node keeps
+/// an arena *offset* instead -- exactly the encoding `osl_add_closure_closure`
+/// uses for its two children.
 ///
-/// Only single-component closures can be folded this way; a closure tree
-/// (id < 0) is returned unscaled rather than silently mis-weighted.
+/// A single component still folds the weight in place (cheap, and the result is
+/// indistinguishable from a MUL node).  A closure tree (id < 0) gets a real
+/// MUL node: folding the weight into its leaves would mutate components the
+/// shader may well use again unscaled (`closure color c = a + b; Ci = 0.5*c +
+/// c;` would then come back with both terms scaled), and returning the tree
+/// unchanged -- which is what this used to do -- silently drops the weight, so
+/// `Ci = 0.5 * (transparent() + anisotropic_vdf(...))` behaved like
+/// `1.0 * (...)` on the device.  Every evaluator on this side
+/// (`med_data_vk`, `collect_closure_entries`, `layer_alpha_vk` and the
+/// background walk) already walks a MUL node.
 GlobalPtr
 osl_mul_closure_color(GlobalPtr sg_, GlobalPtr a, const GlobalPtr w)
 {
@@ -510,7 +548,7 @@ osl_mul_closure_color(GlobalPtr sg_, GlobalPtr a, const GlobalPtr w)
 
     GlobalComponentPtr comp = (GlobalComponentPtr)a;
     if (comp->id < 0)
-        return a;  // tree node: cannot fold, cannot allocate a MUL here
+        return closure_mul_allot(sg_, a, wc->x, wc->y, wc->z);
 
     comp->w.x *= wc->x;
     comp->w.y *= wc->y;
@@ -532,8 +570,8 @@ osl_mul_closure_color(GlobalPtr sg_, GlobalPtr a, const GlobalPtr w)
 
 
 /// Scalar variant: `closure * float`, which OSL emits for `Ci = ward(...)*0.8` /
-/// `Ci = 2.0 * diffuse(N)`.  Same fold-in-place rule as the color version, and
-/// the same root re-publish, because this call is again the last one in the shader.
+/// `Ci = 2.0 * diffuse(N)`.  Same rule as the color version -- a component folds
+/// its weight in place, a closure tree gets a real MUL node.
 GlobalPtr
 osl_mul_closure_float(GlobalPtr sg_, GlobalPtr a, float w)
 {
@@ -542,7 +580,7 @@ osl_mul_closure_float(GlobalPtr sg_, GlobalPtr a, float w)
 
     GlobalComponentPtr comp = (GlobalComponentPtr)a;
     if (comp->id < 0)
-        return a;  // tree node: cannot fold
+        return closure_mul_allot(sg_, a, w, w, w);
 
     comp->w.x *= w;
     comp->w.y *= w;

@@ -4037,16 +4037,15 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
                 continue;
             }
             const Vec3 bw = mulv (branch, load_vec ((GlobalCVec3)(node + 4)));
-            if (id == MX_MEDIUM_VDF_ID_VK) {
-                // A medium is not a BSDF: testrender's `process_bsdf_closure`
-                // skips it (shading.cpp:1483-1660 has no case for it) and only
-                // `process_medium_closure` reads it.  Keeping it as a component
-                // would hand the mixture a fake lobe with albedo 1 and no eval
-                // -- a slot that steers the pick probabilities and the MIS
-                // weights of the lobes the material really built.  The medium
-                // itself is a vacuum in every scene here (`albedo` and
-                // `transmission_color` both black, shading.cpp:1354-1362), so
-                // dropping it is also what the CPU's radiance does.
+            if (id == MX_MEDIUM_VDF_ID_VK || id == MX_ANISOTROPIC_VDF_ID_VK) {
+                // A volume closure is not a BSDF: testrender's
+                // `process_bsdf_closure` skips both ids -- they fall through to
+                // the same `// already processed by process_medium_closure`
+                // case (shading.cpp:1664-1669) and add no lobe -- and only
+                // `process_medium_closure` reads them.  Keeping either as a
+                // component hands the mixture a slot with an id no family
+                // evaluates: it takes a slot away from the lobes the material
+                // really built and shifts their normalisation.
                 cur = -1;
                 continue;
             }
