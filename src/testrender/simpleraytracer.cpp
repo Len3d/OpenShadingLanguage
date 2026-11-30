@@ -2361,7 +2361,12 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fp.width       = xres;
     fp.height      = yres;
     fp.aa           = aa;
-    fp.max_bounces  = std::min(max_bounces, 256);
+    // Device-side path depth cap.  Each (sample, bounce) pair is one submit
+    // plus a fence, so this cap -- not the scene's max_bounces -- sets the
+    // render time of the energy-conserving furnace scenes.  64 is deep enough
+    // for an albedo-bounded furnace (the tail past 64 bounces is below the
+    // 8-bit output floor) while cutting the wave count 4x versus 256.
+    fp.max_bounces  = std::min(max_bounces, 64);
     fp.sample_index = 0;
     fp.sample_count = 0;
     fp.sample_batch = 0;
