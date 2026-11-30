@@ -1894,6 +1894,20 @@ static const int MX_BURLEY_DIFFUSE_ID_VK = 16;
 /// and is not modelled, so its mode falls back to the same lobe.
 static const int MX_SHEEN_ID_VK = 23;
 
+/// `generalized_schlick_bsdf` (closure id 19).  Same GGX + bounded-VNDF body as
+/// the dielectric (`DielectricBSDF`), only with a *colour* Fresnel built from
+/// F0/F90/exponent instead of the IOR, and an IOR synthesised from F0 because
+/// `SchlickLobe` starts from `DielectricLobe` (bsdf_schlick_impl.h:64-74).
+/// With no transmission tint its single lobe is
+/// `eval_turquin_microms_reflection`, i.e. the very same expression the
+/// reflection-only dielectric uses, so both flavours ride on the dielectric's
+/// device code (`mx_dielectric_eval_vk` / `mx_dielectric_sample_vk`).
+///
+/// Entry fields: `ior` carries F0 and `ext` carries F90 (both clamped to [0,1]
+/// the way `SchlickFresnel`'s constructor does), `exponent` the Schlick power.
+/// The entry's `eta` stays unused -- the IOR is derived from F0.
+static const int MX_SCHLICK_ID_VK = 19;
+
 /// `GGXDist` (microfacet_tools_decl.h:13-47): the anisotropic GGX slope
 /// distribution, built from MaterialX's raw x/y roughness the way
 /// `ConductorLobe` builds it (bsdf_conductor_impl.h:89-107) -- re-derive the
@@ -2309,16 +2323,80 @@ inline float mx_emiss_diel_vk (VK_GLOBAL const FrameParams* fp, int sel,
 /// fresnel row zero (bsdf_dielectric_impl.h:74-78), which
 /// `mx_dielectric_eval_vk` reads from `fp->mx_energy`.  Same roughness and
 /// anisotropy parameterisation as that one.
+///
+/// `eta` is the *resolved* IOR (`micro_eta_vk`), i.e. already clamped to the
+/// side the ray is on and, for a generalized Schlick lobe, already derived
+/// from its F0.
 inline float dielec_lobe_E_ms (VK_GLOBAL const FrameParams* fp, const Vec3& N,
-                        const Vec3& wo, float xalpha, float yalpha, float eta,
-                        float path_rough, int backside)
+                               const Vec3& wo, float xalpha, float yalpha,
+                               float eta, float path_rough)
 {
 #pragma clang fp contract(off)
     const GgxVK d     = ggx_make (xalpha, yalpha, path_rough);
     const float cosNO = dot (N, wo);
-    const float fidx  = dielec_table_index (dielec_eta (eta, backside));
+    const float fidx  = dielec_table_index (eta);
     return mx_emiss_diel_vk (fp, 0, d.roughness, fidx,
                              cosNO > 0.0f ? cosNO : 0.0f);
+}
+
+/// The IOR a MaterialX microfacet-family lobe is built with: the dielectric's
+/// own `IOR`, or -- for `generalized_schlick_bsdf`, which carries no IOR -- the
+/// physical IOR `SchlickLobe` synthesises from F0 with the inverse Schlick
+/// approximation (`bsdf_schlick_impl.h:64-68`), which the base
+/// `DielectricFresnel` then clamps exactly like any dielectric's.
+inline float micro_eta_from (int id, float eta, const Vec3& F0, int backside)
+{
+    if (id == MX_SCHLICK_ID_VK) {
+        float avg = (F0.x + F0.y + F0.z) * (1.0f / 3.0f);
+        avg       = vk_clampf (avg, 0.0f, 0.99f);
+        const float s = __builtin_sqrtf (avg);
+        return dielec_eta ((1.0f + s) / (1.0f - s), backside);
+    }
+    return dielec_eta (eta, backside);
+}
+
+inline float micro_eta_vk (const ClosureEntryVK& p)
+{
+    return micro_eta_from (p.id, p.eta, p.ior, p.backside);
+}
+
+/// The Fresnel term at cosine `c`, one channel for a dielectric and the full
+/// colour (F0/F90 per channel) for a generalized Schlick lobe.
+///
+/// `SchlickFresnel::eval` (bsdf_schlick_impl.h:28-35): past the critical angle
+/// the term is 1 (no refracted component), otherwise
+/// `LERP(pow(1 - c, exponent), F0, F90)` -- with F0/F90 clamped to [0,1] by the
+/// constructor and the LERP weight clamped by BSDL's own `LERP`.
+inline Vec3 micro_fresnel_vk (const ClosureEntryVK& p, float c, float eta)
+{
+#pragma clang fp contract(off)
+    if (p.id == MX_SCHLICK_ID_VK) {
+        c = vk_clampf (c, 0.0f, 1.0f);
+        const float tir = eta >= 1.0f ? 0.0f
+                                     : __builtin_sqrtf (bmaxf (1.0f - eta * eta,
+                                                               0.0f));
+        if (c < tir)
+            return mk (1.0f, 1.0f, 1.0f);
+        const float x = vk_clampf (__builtin_powf (1.0f - c, p.exponent), 0.0f,
+                                   1.0f);
+        return mk (p.ior.x + (p.ext.x - p.ior.x) * x,
+                   p.ior.y + (p.ext.y - p.ior.y) * x,
+                   p.ior.z + (p.ext.z - p.ior.z) * x);
+    }
+    const float f = dielec_fresnel (c, eta);
+    return mk (f, f, f);
+}
+
+/// `DielectricBSDF::reflection_probability` (bsdf_dielectric_impl.h:111-118):
+/// the mean of the (negative-clipped) colour Fresnel.  A scalar dielectric
+/// Fresnel is the same in every channel, so the mean is that value and the
+/// subject survives the divide by replacing it.
+inline float micro_prob_vk (const ClosureEntryVK& p, const Vec3& F)
+{
+    if (p.id == MX_SCHLICK_ID_VK)
+        return (bmaxf (F.x, 0.0f) + bmaxf (F.y, 0.0f) + bmaxf (F.z, 0.0f))
+               * (1.0f / 3.0f);
+    return F.x;
 }
 
 /// `DielectricLobe::eval_impl` for both flavours.
@@ -2348,7 +2426,7 @@ inline void mx_dielectric_eval_vk (VK_GLOBAL const FrameParams* fp,
     const Vec3 wiL = mk (dot (wi, X), dot (wi, Y), dot (wi, N));
     if (!(woL.z > 0.0f))
         return;
-    const float eta   = dielec_eta (p.eta, p.backside);
+    const float eta   = micro_eta_vk (p);
     const GgxVK d     = ggx_make (p.xalpha, p.yalpha, path_rough);
     const int dorefl = (p.refl_tint.x > 0.0f || p.refl_tint.y > 0.0f
                         || p.refl_tint.z > 0.0f)
@@ -2371,13 +2449,22 @@ inline void mx_dielectric_eval_vk (VK_GLOBAL const FrameParams* fp,
         const float G1     = ggx_G1_vk (d, woL);
         pdf                = D_refl / (4.0f * woL.z);
         const float out    = ggx_G2_G1_vk (d, wiL, woL) * G1 / DrD;
-        const float F      = dielec_fresnel (cosMO, eta);
         const float E_ms   = mx_emiss_vk (fp, d.roughness, woL.z);
         const float msf    = E_ms / bmaxf (0.01f, 1.0f - E_ms);
         // Turquin eq. 16, then the dielectric tint (get_tint(wi.z) = refl_tint
-        // for a reflected direction).
-        const float lobe = F * (1.0f + F * msf) * out;
-        weight           = mul (p.refl_tint, lobe);
+        // for a reflected direction).  A generalized Schlick lobe is the same
+        // body with the colour Fresnel, which is why it rides on this branch
+        // whenever it carries no transmission tint.
+        if (p.id == MX_SCHLICK_ID_VK) {
+            const Vec3 Fv = micro_fresnel_vk (p, cosMO, eta);
+            const Vec3 ms = add (mk (1.0f, 1.0f, 1.0f), mul (Fv, msf));
+            weight        = mulv (p.refl_tint, mulv (mulv (Fv, ms),
+                                                     mk (out, out, out)));
+        } else {
+            const float F    = dielec_fresnel (cosMO, eta);
+            const float lobe = F * (1.0f + F * msf) * out;
+            weight           = mul (p.refl_tint, lobe);
+        }
         return;
     }
     // The transmissive lobe renormalises the *combined* hemispherical energy.
@@ -2396,8 +2483,20 @@ inline void mx_dielectric_eval_vk (VK_GLOBAL const FrameParams* fp,
         const float DrD    = ggx_D_refl_D_vk (d, woL, mh);
         const float D_refl = DrD * D;
         const float G1     = ggx_G1_vk (d, woL);
-        const float F      = dielec_fresnel (cosMO, eta);
-        const float P      = F;  // reflection_probability: the tint-free Fresnel
+        if (p.id == MX_SCHLICK_ID_VK) {
+            // `out = F * (G2_G1 * G1 / (D_refl_D * P))` with a *colour* F and a
+            // scalar P: the two no longer cancel, so the divide stays.
+            const Vec3 Fv = micro_fresnel_vk (p, cosMO, eta);
+            const float P = micro_prob_vk (p, Fv);
+            if (!(P > 0.0f))
+                return;
+            pdf            = D_refl / (4.0f * woL.z) * P;
+            const float gq = ggx_G2_G1_vk (d, wiL, woL) * G1 / (DrD * P);
+            weight         = mul (mulv (p.refl_tint, mul (Fv, gq)), comp);
+            return;
+        }
+        const float F = dielec_fresnel (cosMO, eta);
+        const float P = F;  // reflection_probability: the tint-free Fresnel
         if (!(P > 0.0f))
             return;
         pdf = D_refl / (4.0f * woL.z) * P;
@@ -2417,9 +2516,10 @@ inline void mx_dielectric_eval_vk (VK_GLOBAL const FrameParams* fp,
         const float cosHI = dot (Ht, wiL);
         if (!(cosHO > 0.0f) || cosHI >= 0.0f)
             return;
-        const float F  = dielec_fresnel (cosHO, eta);
-        const float Ft = 1.0f - F;
-        const float Pt = 1.0f - F;
+        const int schlick = p.id == MX_SCHLICK_ID_VK;
+        const Vec3 Fv     = micro_fresnel_vk (p, cosHO, eta);
+        const Vec3 Ft     = sub (mk (1.0f, 1.0f, 1.0f), Fv);
+        const float Pt    = 1.0f - micro_prob_vk (p, Fv);
         if (!(Ht.z > 0.0f) || !(Pt > 0.0f))
             return;
         const float D  = ggx_D_vk (d, Ht);
@@ -2428,11 +2528,15 @@ inline void mx_dielectric_eval_vk (VK_GLOBAL const FrameParams* fp,
         const float J  = (-cosHI * cosHO * (eta * eta)) / (woL.z * de * de);
         const float DrD    = ggx_D_refl_D_vk (d, woL, Ht);
         const float D_refl = DrD * D;
-        const float out    = Ft
-                          * (ggx_G2_G1_vk (d, mk (wiL.x, wiL.y, -wiL.z), woL)
-                             * G1 / (DrD * Pt));
-        pdf    = D_refl * J * Pt;
-        weight = mul (p.refr_tint, out * comp);
+        pdf                = D_refl * J * Pt;
+        const float g2 = ggx_G2_G1_vk (d, mk (wiL.x, wiL.y, -wiL.z), woL) * G1
+                         / (DrD * Pt);
+        if (schlick)
+            weight = mul (mulv (p.refr_tint, mul (Ft, g2)), comp);
+        else {
+            const float out = Ft.x * g2;
+            weight          = mul (p.refr_tint, out * comp);
+        }
     }
 }
 
@@ -2461,7 +2565,7 @@ inline void mx_dielectric_sample_vk (VK_GLOBAL const FrameParams* fp,
     // constructor set to the *regularised scalar* roughness -- not the squared
     // alpha `GGXDist::roughness()` hands back for the plain microfacet lobe.
     lobe_rough    = d.roughness;
-    const float eta   = dielec_eta (p.eta, p.backside);
+    const float eta   = micro_eta_vk (p);
     const int dorefl = (p.refl_tint.x > 0.0f || p.refl_tint.y > 0.0f
                         || p.refl_tint.z > 0.0f)
                            ? 1
@@ -2481,7 +2585,9 @@ inline void mx_dielectric_sample_vk (VK_GLOBAL const FrameParams* fp,
     if (!dorefr) {
         dirL = sub (mul (m, 2.0f * cosMO), woL);
     } else {
-        const float P = dielec_fresnel (cosMO, eta);
+        // `reflection_probability(fresnel.eval(cosMO))`: the mean of the colour
+        // Fresnel for a generalized Schlick lobe, the scalar itself otherwise.
+        const float P = micro_prob_vk (p, micro_fresnel_vk (p, cosMO, eta));
         did_refl      = rz < P;
         if (did_refl) {
             dirL = sub (mul (m, 2.0f * cosMO), woL);
@@ -2631,13 +2737,17 @@ static const int MX_TRANSPARENT_ID_VK = 21;
 /// tint lives in the closure parameter block and its eval brightens at grazing
 /// angles instead of following Lambert.
 ///
+/// `mx_generalized_schlick` (19) is gone too: it rides on
+/// `mx_dielectric_eval_vk`, with `micro_eta_vk` / `micro_fresnel_vk` /
+/// `micro_prob_vk` giving it the IOR and colour Fresnel that body needs.
+///
 /// Rewriting the id at flatten time rather than adding a branch to
 /// `component_eval` / `lobe_sample_vk` keeps those call sites free of a lobe
 /// apiece for the families still unmodelled.
 inline bool
 closure_is_lambert_fallback_vk (int id)
 {
-    return id == 19 || id == 20 || id == 22 || id == 28;
+    return id == 20 || id == 22 || id == 28;
 }
 
 // ---- compile-time closure sets ---------------------------------------------
@@ -2802,6 +2912,34 @@ fill_closure_entry (ClosureEntryVK& e, int id, long long off, const Vec3& w,
         e.xalpha    = *(VK_GLOBAL const float*)(node + 72);
         e.yalpha    = *(VK_GLOBAL const float*)(node + 76);
         e.eta       = *(VK_GLOBAL const float*)(node + 80);
+    } else if (id == MX_SCHLICK_ID_VK) {
+        // mtx::SchlickLobe::Data (bsdf_schlick_decl.h:34-46), a LayeredData
+        // like the dielectric's, so N starts at +24: N (24), U (36),
+        // refl_tint (Cr, 48), refr_tint (Ct, 60), roughness_x (72),
+        // roughness_y (76), F0 (80), F90 (92), exponent (104), distribution
+        // (108).
+        //
+        // `SchlickFresnel`'s constructor clamps both F0 and F90 into [0,1]
+        // (bsdf_schlick_impl.h:20-25), so the entry only ever sees clamped
+        // values; the IOR the lobe needs is derived from F0 at eval time
+        // (`micro_eta_vk`).
+        e.N         = load_vec ((GlobalCVec3)(node + 24));
+        e.U         = load_vec ((GlobalCVec3)(node + 36));
+        e.refl_tint = load_vec ((GlobalCVec3)(node + 48));
+        e.refr_tint = load_vec ((GlobalCVec3)(node + 60));
+        e.xalpha    = *(VK_GLOBAL const float*)(node + 72);
+        e.yalpha    = *(VK_GLOBAL const float*)(node + 76);
+        {
+            const Vec3 f0 = load_vec ((GlobalCVec3)(node + 80));
+            const Vec3 f9 = load_vec ((GlobalCVec3)(node + 92));
+            e.ior = mk (vk_clampf (f0.x, 0.0f, 1.0f),
+                        vk_clampf (f0.y, 0.0f, 1.0f),
+                        vk_clampf (f0.z, 0.0f, 1.0f));
+            e.ext = mk (vk_clampf (f9.x, 0.0f, 1.0f),
+                        vk_clampf (f9.y, 0.0f, 1.0f),
+                        vk_clampf (f9.z, 0.0f, 1.0f));
+        }
+        e.exponent = *(VK_GLOBAL const float*)(node + 104);
     } else if (id == MX_SHEEN_ID_VK) {
         // mtx::SheenLobe::Data, which derives from LayeredData (a `const void*
         // closure`, bsdf_decl.h:30), so N starts at +24 like the dielectric's:
@@ -2904,22 +3042,31 @@ inline Vec3 layer_alpha_vk (VK_GLOBAL ShaderGlobals* sg,
             // for those (shading.cpp:1262-1272), which matters here because
             // the device folds MUL weights into the component.
             Vec3 a = mk (1.0f, 1.0f, 1.0f);
-            if (id == MX_DIELECTRIC_ID_VK) {
+            if (id == MX_DIELECTRIC_ID_VK || id == MX_SCHLICK_ID_VK) {
                 const Vec3 ct = load_vec ((GlobalCVec3)(node + 60));
                 if (ct.x > 0.0f || ct.y > 0.0f || ct.z > 0.0f) {
                     // A transmissive dielectric has `filter_o = ZERO`
-                    // (bsdf_dielectric_decl.h:149-153).
+                    // (bsdf_dielectric_decl.h:149-153), and so does a
+                    // generalized Schlick lobe with a transmission tint
+                    // (bsdf_schlick_decl.h:161-165).
                     a = mk (0.0f, 0.0f, 0.0f);
                 } else {
                     const Vec3 N = visible_normal_vk (wo, load_vec ((GlobalCVec3)(node + 24)));
+                    // `filter_o` is `E_ms` out of the reflection-front table; a
+                    // Schlick lobe reads the *same* table, indexed by the IOR
+                    // it synthesised from F0.  `Power(E_ms, 1)` for the
+                    // Schlick, `E_ms * absorption` for the dielectric -- the
+                    // Schlick carries no absorption parameter.
+                    const float eta = micro_eta_from (
+                        id, *(VK_GLOBAL const float*)(node + 80),
+                        load_vec ((GlobalCVec3)(node + 80)), sg->backfacing);
                     const float opa = 1.0f
                                     - dielec_lobe_E_ms (fp, N,
                                                         wo,
                                                         *(VK_GLOBAL const float*)(node + 72),
                                                         *(VK_GLOBAL const float*)(node + 76),
-                                                        *(VK_GLOBAL const float*)(node + 80),
-                                                        path_rough,
-                                                        sg->backfacing);
+                                                        eta,
+                                                        path_rough);
                     a = mul (load_vec ((GlobalCVec3)(node + 4)), opa);
                 }
             } else if (id == MX_SHEEN_ID_VK) {
@@ -3861,7 +4008,9 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
             // component (`closure_is_lambert_fallback_vk`).  Rewriting the id
             // here keeps `component_eval` / `lobe_sample_vk` free of branches
             // the huge Burley kernel cannot afford.
-            int leaf = (falsesect && id == MX_DIELECTRIC_ID_VK)
+            int leaf = (falsesect
+                        && (id == MX_DIELECTRIC_ID_VK
+                            || id == MX_SCHLICK_ID_VK))
                            ? TRANSPARENT_ID_VK
                            : id;
             if (leaf == MX_TRANSPARENT_ID_VK)
@@ -3943,19 +4092,21 @@ inline Vec3 closure_entry_albedo (VK_GLOBAL const FrameParams* fp,
         }
     }
     if constexpr (CS & CS_MXD) {
-        if (e.id == MX_DIELECTRIC_ID_VK) {
+        if (e.id == MX_DIELECTRIC_ID_VK || e.id == MX_SCHLICK_ID_VK) {
             // `DielectricLobe::albedo_impl()` (bsdf_dielectric_decl.h:155-158):
             // a transmissive lobe is `Power::UNIT()` (its two halves together
             // pass everything through), a reflection-only one
             // `refl_tint * (1 - E_ms)`.  Either way this is the one family
             // whose albedo is *not* its branch weight -- it is what the CPU's
             // get_albedo hands prepare() and the roulette, so it has to match.
+            // `SchlickLobe::albedo_impl()` (bsdf_schlick_decl.h:167-171) is
+            // the same expression.
             if (e.refr_tint.x > 0.0f || e.refr_tint.y > 0.0f
                 || e.refr_tint.z > 0.0f)
                 return mk (e.w.x, e.w.y, e.w.z);
             const Vec3 N  = visible_normal_vk (wo, e.N);
             const float E = dielec_lobe_E_ms (fp, N, wo, e.xalpha, e.yalpha,
-                                              e.eta, path_rough, e.backside);
+                                              micro_eta_vk (e), path_rough);
             const float k = 1.0f - E;
             return mk (e.w.x * e.refl_tint.x * k,
                        e.w.y * e.refl_tint.y * k,
@@ -4091,8 +4242,8 @@ inline Vec3 component_eval (VK_GLOBAL const FrameParams* fp,
         }
     }
     if constexpr (CS & CS_MXD) {
-        if (e.id == MX_DIELECTRIC_ID_VK) {
-            // Both flavours: `mx_dielectric_eval_vk` answers for the
+        if (e.id == MX_DIELECTRIC_ID_VK || e.id == MX_SCHLICK_ID_VK) {
+            // Both flavours of either: `mx_dielectric_eval_vk` answers for the
             // reflection half (`wi.z > 0`) and for the transmitted one, which
             // is what light sampling needs to reach the environment *through*
             // the glass.  The old `refr_tint` guard here dropped every NEE
@@ -4296,8 +4447,8 @@ inline int lobe_sample_vk (VK_GLOBAL const FrameParams* fp,
         }
     }
     if constexpr (CS & CS_MXD) {
-        if (e.id == MX_DIELECTRIC_ID_VK) {
-            // The dielectric samples like the conductor: draw a micro normal
+        if (e.id == MX_DIELECTRIC_ID_VK || e.id == MX_SCHLICK_ID_VK) {
+            // All of them sample like the conductor: draw a micro normal
             // from the bounded VNDF, then reflect or refract off it
             // (`DielectricBSDF::sample`).
             Vec3 dw;

@@ -1010,6 +1010,12 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                                 cs |= osl_vk_abi::kClosureSetMXC;
                                 break;
                             case 17:  // dielectric_bsdf (MaterialX)
+                            case 19:  // generalized_schlick_bsdf (MaterialX)
+                                // The Schlick lobe is the dielectric body with a
+                                // colour Fresnel, so both live in the same
+                                // kernel set; mapping 19 here keeps the two
+                                // Schlick-only scenes off the huge `_all`
+                                // kernel (SPIR-V size and compile time).
                                 cs |= osl_vk_abi::kClosureSetMXD;
                                 break;
                             case 25:  // anisotropic_vdf (MaterialX volume)
