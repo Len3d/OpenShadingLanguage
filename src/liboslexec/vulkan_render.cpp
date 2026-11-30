@@ -773,6 +773,24 @@ inline void pixar_frame(const Vec3& n, Vec3& u, Vec3& v)
     v = mk(b, sign + n.y * n.y * a, -n.y);
 }
 
+/// BSDL's `Frame(Z, X)` (tools.h:483-495).  Every BSDL lobe is built on
+/// `Lobe(child, Z, globals.wo, ...)` (bsdf_impl.h), which spins the x axis onto
+/// the *view* direction -- `pixar_frame` is only the degenerate fallback used
+/// when wo is parallel to Z.  Spinning the frame changes `sin(theta_h)` for a
+/// microfacet lobe, so a lobe whose basis is arbitrary (as `pixar_frame` is)
+/// gets the right distribution but the wrong per-sample weights.
+inline void lobe_frame_vk(const Vec3& Z, const Vec3& Xraw, Vec3& X, Vec3& Y)
+{
+    const Vec3 xn = normalize(Xraw);
+    const float zx = dot(Z, xn);
+    if (!(zx < 0.999f) || !(zx > -0.999f)) {
+        pixar_frame(Z, X, Y);
+        return;
+    }
+    Y = normalize(cross(Z, xn));
+    X = cross(Y, Z);
+}
+
 /// Sampling::sample_cosine_hemisphere (sampling.h:92-100), device side.
 inline Vec3 sample_cosine_hemisphere(const Vec3& n, float rndx, float rndy,
                                      float& pdf)
@@ -1860,7 +1878,7 @@ sheen_zeltner_eval_vk (VK_GLOBAL const FrameParams* fp, const ClosureEntryVK& p,
     pdf    = 0.0f;
     Vec3 N = visible_normal_vk (wo, p.N);
     Vec3 u, v;
-    pixar_frame (N, u, v);
+    lobe_frame_vk (N, wo, u, v);
     const float woZ = dot (N, wo);
     const float wiZ = dot (N, wi);
     // `is_reflection = cosNI > 0 && cosNO >= 0`, `do_self` needs a front face;
@@ -1895,7 +1913,7 @@ sheen_zeltner_sample_vk (VK_GLOBAL const FrameParams* fp,
         return;
     Vec3 N = visible_normal_vk (wo, p.N);
     Vec3 u, v;
-    pixar_frame (N, u, v);
+    lobe_frame_vk (N, wo, u, v);
     const float woZ = dot (N, wo);
     if (!(woZ >= 0.0f))
         return;
@@ -1981,7 +1999,7 @@ sheen_eval_vk (VK_GLOBAL const FrameParams* fp, const ClosureEntryVK& p,
     pdf    = 0.0f;
     Vec3 N = visible_normal_vk (wo, p.N);
     Vec3 u, v;
-    pixar_frame (N, u, v);
+    lobe_frame_vk (N, wo, u, v);
     const float woZ = dot (N, wo);
     const float woX = dot (u, wo), woY = dot (v, wo);
     const float wiZ = dot (N, wi);
@@ -2039,7 +2057,7 @@ sheen_sample_vk (VK_GLOBAL const FrameParams* fp, const ClosureEntryVK& p,
         return;
     Vec3 N = visible_normal_vk (wo, p.N);
     Vec3 u, v;
-    pixar_frame (N, u, v);
+    lobe_frame_vk (N, wo, u, v);
     Vec3 l = uniform_hemisphere_local_vk (rx, ry);
     wi     = add (add (mul (u, l.x), mul (v, l.y)), mul (N, l.z));
     sheen_eval_vk (fp, p, wo, wi, path_rough, weight, pdf);
@@ -5755,7 +5773,11 @@ inline void fill_globals(VK_GLOBAL ShaderGlobals* sg, const SceneView& s,
     // The CPU flips N and Ng when the hit is backfacing
     // (simpleraytracer.cpp:946-950).  Skipping that flip leaves a whole
     // silhouette band shaded with an inward normal -- visible as stripes.
-    const bool backface = dot(N, r.direction) > 0.0f;
+    // ...and the decision is made on the *geometric* normal: the CPU tests
+    // `sg.Ng.dot(sg.I) > 0`.  On a smoothly shaded sphere N and Ng disagree by
+    // a hair near the silhouette, so testing N instead flips a different subset
+    // of the grazing samples and shades that band with an inward normal.
+    const bool backface = dot(Ng, r.direction) > 0.0f;
     const Vec3 Ns       = backface ? mul(N, -1.0f) : N;
     store_vec(&sg->Ng, backface ? mul(Ng, -1.0f) : Ng);
     store_vec(&sg->N, Ns);
