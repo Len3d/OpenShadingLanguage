@@ -757,6 +757,37 @@ floori(float v)
     return (v < (float)i) ? i - 1 : i;
 }
 
+
+/// True for a value that is neither NaN nor large enough to overflow a square.
+///
+/// Written as a pair of comparisons rather than `isfinite()` on purpose: this
+/// translation unit is compiled by clspv, where the builtin's lowering is not
+/// guaranteed, while `a < b && a > -b` is two selects.  NaN fails both
+/// comparisons, so it reads as "not usable" without a separate test.
+///
+/// The bound is 1e15, not the float maximum: ellipse_axes() squares each
+/// derivative, and a magnitude past ~1.8e19 squares to Inf, after which
+/// `A + C - root` is Inf - Inf = NaN and the whole lookup is NaN.  The
+/// reference computes A/B/C in double (texturesys.cpp:2167-2176) so it never
+/// overflows there, and it then caps both axis lengths at 1000 anyway, so any
+/// derivative this large describes a footprint that is clamped either way.
+static bool
+vk_finite(float x)
+{
+    return x < 1.0e15f && x > -1.0e15f;
+}
+
+
+/// sqrt() that maps a negative argument to zero, mirroring OIIO's safe_sqrt().
+/// `0.5*(A + C - root)` can land a hair below zero in float after the two
+/// squares round, and a plain sqrt() would turn that into NaN.
+static float
+vk_safe_sqrt(float x)
+{
+    return __builtin_sqrtf(x > 0.0f ? x : 0.0f);
+}
+
+
 /// Position of tap `i` of `n`, in [-1,1), exactly as
 /// compute_ellipse_sampling() spaces them: `p_i = 2*(i+0.5)/n - 1`.
 static float
@@ -993,18 +1024,47 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
     // render-shaderball the wall's second-bounce footprints are wall-sized and
     // elongated, most taps land outside the image, and that lost mass is the
     // ~14% of frame radiance the device used to be too bright by.
+    // A background lookup can be handed a non-finite derivative: the camera
+    // ray's dual carries an infinite pdf into the shading point, and
+    // `Dx(u)/Dx(v)` then differentiates that.  The CPU never sees such a
+    // number here (its reference frame is clean), and texturesys.cpp has no
+    // guard either, so it must be handled on the device: squaring an Inf
+    // overflows, `A + C - root` becomes Inf - Inf = NaN, and every tap after
+    // that is NaN -- which is what turned all 38 rows of render-raytypes into
+    // NaN.  Zeroing the offending derivative degrades that lookup to a point
+    // sample, which is what the pre-filter device code effectively did.
+    dsdx = vk_finite(dsdx) ? dsdx : 0.0f;
+    dtdx = vk_finite(dtdx) ? dtdx : 0.0f;
+    dsdy = vk_finite(dsdy) ? dsdy : 0.0f;
+    dtdy = vk_finite(dtdy) ? dtdy : 0.0f;
+
     float ellipse_A = dtdx * dtdx + dtdy * dtdy;
     float ellipse_B = -2.0f * (dsdx * dtdx + dsdy * dtdy);
     float ellipse_C = dsdx * dsdx + dsdy * dsdy;
-    float eroot     = __builtin_sqrtf((ellipse_A - ellipse_C)
-                                  * (ellipse_A - ellipse_C)
-                                  + ellipse_B * ellipse_B);
-    float emajor    = __builtin_sqrtf(0.5f * (ellipse_A + ellipse_C + eroot));
-    float eminor    = __builtin_sqrtf(0.5f * (ellipse_A + ellipse_C - eroot));
+    float ee        = ellipse_A - ellipse_C;
+    float eroot     = __builtin_sqrtf(ee * ee + ellipse_B * ellipse_B);
+    // ellipse_axes() uses safe_sqrt(), which maps a negative argument to zero,
+    // and then caps both axes at 1000: a footprint wider than that is clamped
+    // rather than allowed to pick an arbitrarily coarse level.
+    float emajor = vk_safe_sqrt(0.5f * (ellipse_A + ellipse_C + eroot));
+    float eminor = vk_safe_sqrt(0.5f * (ellipse_A + ellipse_C - eroot));
+    emajor       = emajor > 1000.0f ? 1000.0f : emajor;
+    eminor       = eminor > 1000.0f ? 1000.0f : eminor;
     // atan2's mapping to GLSL.std.450 Atan2 goes through the same
     // llvm.atan2.f32 intrinsic path as sqrt and log2.
     float etheta = __builtin_atan2f(ellipse_B, ellipse_A - ellipse_C) * 0.5f
                    + 1.5707963267948966f;  // + pi/2
+    // A footprint that collapses to a point -- dsdx = dtdx = dsdy = dtdy = 0,
+    // which is what the guard above leaves behind for a non-finite dual -- gives
+    // Atan2(0, 0).  The reference computes that in double, where it is 0; on the
+    // device the intrinsic's 0/0 is undefined and Intel returns NaN, and
+    // `cos(NaN) * spread` is NaN even when spread is 0, so every tap coordinate
+    // becomes NaN and the whole lookup comes back NaN.  That is what turned
+    // render-raytypes' background into a NaN frame: the camera ray's dual is
+    // infinite there, all four derivatives were zeroed, and the degenerate
+    // ellipse poisoned the taps.  A point footprint has no orientation, so zero
+    // it and let the single tap sample (s, t) straight.
+    etheta = vk_finite(etheta) ? etheta : 0.0f;
 
     // anisotropic_aspect() (texture_pvt.h:494) does not merely clamp the
     // reported aspect: with `conservative_filter` (the OSL default) it also
