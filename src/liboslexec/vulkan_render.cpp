@@ -6558,9 +6558,15 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             }
 
             Vec3 P = load_vec(&sg->P);
-            Vec3 n = load_vec(&sg->N);
-            if (dot(n, ray.direction) > 0.0f)
-                n = mul(n, -1.0f);
+            // `sg->N` already carries the CPU's backface flip (fill_globals:
+            // `dot(Ng, I) > 0`).  Do *not* re-flip it against the ray here.  On a
+            // displaced or otherwise bumpy surface the interpolated shading
+            // normal routinely tilts a hair past the ray on a *front*-facing
+            // hit (`dot(N, I) > 0` while `dot(Ng, I) < 0`), and the CPU keeps N
+            // untouched in that case.  Flipping it mirrors the cosine lobe
+            // under the surface, which sends every such sample off in a
+            // completely different direction on the next bounce.
+            const Vec3 n = load_vec(&sg->N);
 
             do {
                 if (b == p->max_bounces)
