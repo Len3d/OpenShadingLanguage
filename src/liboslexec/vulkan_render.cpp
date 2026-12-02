@@ -5140,7 +5140,10 @@ inline bool thin_sample_vk (VK_GLOBAL const FrameParams* fp,
         thin_ec_lobe_vk (w, p, lwi, diff, trans, Tprob, Eo);
     } else {
         const float ux  = thin_stretch_vk (rx, 1.0f - PE, PE);
-        const bool  back = rz >= Tprob;  // the wrapper always allows refraction
+        // `!(!dorefract || (both && rnd.z >= Tprob))` with both halves allowed:
+        // the cosine lobe lands under the surface (transmission) for the first
+        // `Tprob` of the draw, exactly like the CPU picks its side.
+        const bool back = rz < Tprob;
         const Vec3  l    = cos_hemisphere_local_vk (ux, ry);
         lwi              = back ? mk (l.x, l.y, -l.z) : l;
         thin_ec_lobe_vk (w, p, lwi, diff, trans, Tprob, Eo);
