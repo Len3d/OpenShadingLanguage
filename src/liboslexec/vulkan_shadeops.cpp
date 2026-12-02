@@ -757,11 +757,135 @@ floori(float v)
     return (v < (float)i) ? i - 1 : i;
 }
 
-static int
-clampi(int v, int lo, int hi)
+/// Position of tap `i` of `n`, in [-1,1), exactly as
+/// compute_ellipse_sampling() spaces them: `p_i = 2*(i+0.5)/n - 1`.
+static float
+tap_position(int i, int n)
 {
-    return v < lo ? lo : (v > hi ? hi : v);
+    return 2.0f * ((float)i + 0.5f) / (float)n - 1.0f;
 }
+
+
+/// One texel of a tap, with OIIO's default *black* wrap.
+///
+/// The CPU samples through `sample_bilinear` / `sample_bicubic` with
+/// `WrapBlack`: each texel is tested against the image bounds (`wrap_black`
+/// returns false outside), a texel that falls outside contributes zero, and the
+/// weights are **not** renormalised (texturesys.cpp: the `none(stvalid)`
+/// early-out and the `texel_simd[j][i].clear()` that blanks the out-of-range
+/// corners).  A lookup that stays inside the image is unaffected, because the
+/// weights already sum to one.
+///
+/// This matters as soon as the level becomes coarse: at a 1x1 level the texel
+/// centre sits in the middle of the image, so any point in the lower-left half
+/// averages in black.  render-shaderball's walls span the whole image and their
+/// second-bounce footprints are wall-sized, so the reference loses a large
+/// share of their radiance there; a device that clamps to the edge texel
+/// instead comes out brighter.
+///
+/// Branch-free on purpose: the address is clamped to a real texel so nothing
+/// reads out of bounds, and an out-of-bounds texel's weight is multiplied by
+/// zero.  Written as selects rather than `if`s because a branchy tap loop
+/// makes clspv's optimizer emit a predicated vector loop whose
+/// `llvm.experimental.cttz.elts.i64.v4i1` has no SPIR-V lowering, and the
+/// module then fails to compile at render setup.
+static float
+texel_black(int lw, int lh, GlobalFloatCPtr lvl, int tch, int c, int x, int y,
+            float weight)
+{
+    const int cx    = x < 0 ? 0 : (x >= lw ? lw - 1 : x);
+    const int cy    = y < 0 ? 0 : (y >= lh ? lh - 1 : y);
+    const float in  = (x >= 0 && x < lw && y >= 0 && y < lh) ? 1.0f : 0.0f;
+    // A channel the file does not carry reads as one (the host's RGBA
+    // expansion filled alpha that way), but only inside the image.
+    const bool carry = c < tch;
+    return in * weight * (carry ? lvl[(cy * lw + cx) * tch + c] : 1.0f);
+}
+
+
+/// One of `sample_bicubic`'s four B-spline weights
+/// (evalBSplineWeights, texturesys.cpp:2941).  All four are non-negative and
+/// sum to one, so an in-bounds lookup matches bilinear; the wider 4x4 support
+/// is what makes black wrap cost more energy near the edges, which is what the
+/// reference sees on the wall-sized footprints.
+static float
+bspline_weight(int k, float f)
+{
+    const float o  = 1.0f - f;
+    const float w0 = (k == 0) ? (1.0f / 6.0f) * o * o * o : 0.0f;
+    const float w1 = (k == 1) ? 2.0f / 3.0f - 0.5f * f * f * (2.0f - f) : 0.0f;
+    const float w2 = (k == 2) ? 2.0f / 3.0f - 0.5f * o * o * (2.0f - o) : 0.0f;
+    const float w3 = (k == 3) ? (1.0f / 6.0f) * f * f * f : 0.0f;
+    return w0 + w1 + w2 + w3;
+}
+
+
+/// Bicubic tap: `sample_bicubic`'s 4x4 gather in black wrap.  The texels run
+/// from `x0-1` to `x0+2` because the sample sits between the middle two
+/// (texturesys.cpp:3096-3103).
+static float
+bicubic_tap_black(int lw, int lh, GlobalFloatCPtr lvl, int tch, int c, float s,
+                  float t)
+{
+    float x  = s * (float)lw - 0.5f;
+    float y  = t * (float)lh - 0.5f;
+    int x0   = floori(x);
+    int y0   = floori(y);
+    float fx = x - (float)x0;
+    float fy = y - (float)y0;
+
+    float acc = 0.0f;
+    for (int j = 0; j < 4; ++j) {
+        const float wy = bspline_weight(j, fy);
+        for (int i = 0; i < 4; ++i)
+            acc += texel_black(lw, lh, lvl, tch, c, x0 - 1 + i, y0 - 1 + j,
+                               bspline_weight(i, fx) * wy);
+    }
+    return acc;
+}
+
+
+/// One channel of a bilinear tap at a level, with OIIO's default *black* wrap.
+///
+/// The CPU samples through TextureSystemImpl::sample_bilinear with
+/// `WrapBlack`: each of the four texels is tested against the image bounds
+/// (wrap_black returns false outside), a texel that falls outside contributes
+/// zero, and the bilinear weights are **not** renormalised (texturesys.cpp:
+/// the `none(stvalid)` early-out plus the `texel_simd[j][i].clear()` that blanks
+/// the out-of-range corners).  A lookup that stays inside the image is
+/// unaffected, because the four weights already sum to one.
+///
+/// This matters as soon as the level becomes coarse: at a 1x1 level the texel
+/// centre sits at the middle of the image, so a point anywhere in the
+/// lower-left half of the surface averages in black.  render-shaderball's walls
+/// span the whole image and their second-bounce footprints are wall-sized, so
+/// the CPU darkens them by ~14% of the frame's radiance and the device, which
+/// always clamped to the edge texel, came out that much brighter.
+///
+/// Returns the interpolated value of channel `c` at (s,t) on level `lw`x`lh`;
+/// a channel the file does not carry reads as one (the host's RGBA expansion
+/// filled alpha that way), but only where that texel is inside the image.
+static float
+bilinear_tap_black(int lw, int lh, GlobalFloatCPtr lvl, int tch, int c, float s,
+                   float t)
+{
+    // OIIO's texture coordinates put t=0 at the *bottom* of the image, and the
+    // order the host stores the rows in already matches that, so t indexes
+    // them directly (flipping t here mirrors the environment map).
+    float x  = s * (float)lw - 0.5f;
+    float y  = t * (float)lh - 0.5f;
+    int x0   = floori(x);
+    int y0   = floori(y);
+    float fx = x - (float)x0;
+    float fy = y - (float)y0;
+
+    const int xa = x0, xb = x0 + 1;
+    return texel_black(lw, lh, lvl, tch, c, xa, y0, (1.0f - fx) * (1.0f - fy))
+           + texel_black(lw, lh, lvl, tch, c, xb, y0, fx * (1.0f - fy))
+           + texel_black(lw, lh, lvl, tch, c, xa, y0 + 1, (1.0f - fx) * fy)
+           + texel_black(lw, lh, lvl, tch, c, xb, y0 + 1, fx * fy);
+}
+
 
 int
 osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
@@ -834,87 +958,159 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
                           ? tab[slot].channels
                           : 4;
 
-    // Which mip level the CPU would have picked.  The CPU goes through OIIO's
-    // TextureSystemImpl::texture_lookup_trilinear_mipmap, which builds the
-    // anisotropy ellipse of the (s,t)-vs-(x,y) Jacobian, takes its MAJOR axis
-    // length as the footprint, and uses log2 of that as the (fractional) level;
-    // the fractional part is the trilinear blend weight.  Reproducing that here
-    // is what makes the device land on the same level as the CPU -- the earlier
-    // `max(|dsdx|*w, |dtdy|*h)` only looked at the two axis-aligned gradients,
-    // ignored the cross terms, and then refused to blend anything below one
-    // texel, so it picked a level that was both too coarse and unblended.
-    //
-    // The derivatives are taken into texel space first (s scaled by width,
-    // t by height) because the ellipse is axis-aligned in texels, not in the
-    // 0-1 parameterisation.
-    float j00 = dsdx * (float)w;  // d(s in texels) / dx
-    float j01 = dsdy * (float)w;  // d(s in texels) / dy
-    float j10 = dtdx * (float)h;  // d(t in texels) / dx
-    float j11 = dtdy * (float)h;  // d(t in texels) / dy
-    // Eigenvalues of the 2x2 metric [[E,F],[F,G]] are the squared axis lengths.
-    float E    = j00 * j00 + j10 * j10;
-    float F    = j00 * j01 + j10 * j11;
-    float G    = j01 * j01 + j11 * j11;
-    float tr2  = 0.5f * (E + G);
-    float det2 = 0.5f * (E - G);
-    float sq   = det2 * det2 + F * F;
-    sq         = sq > 0.0f ? __builtin_sqrtf(sq) : 0.0f;
-    float major = tr2 + sq;  // larger eigenvalue
-    major       = major > 0.0f ? __builtin_sqrtf(major) : 0.0f;
-    float minor = tr2 - sq;  // smaller eigenvalue
-    minor       = minor > 0.0f ? __builtin_sqrtf(minor) : 0.0f;
-    // OIIO picks the level from the MINOR axis, not the major one:
-    // compute_miplevels() tests `minorlength * minwh[m] <= 1` to decide where
-    // to stop (texturesys.cpp:1991-1997) and then takes several taps along
-    // the major axis to cover the rest.  Selecting from the major axis here
-    // therefore asked for log2(major/minor) levels too many, which is what made
-    // render-uv's grid sphere look softer than the CPU: on a sphere's warped
-    // uv the footprint is often 2-3x elongated, i.e. 1-1.5 levels of unwanted
-    // blur.  Measured over the LOD bias sweep, the CPU agrees best at exactly
-    // log2(minor).
-    //
-    // With a single trilinear tap the elongated direction is only covered as
-    // far as the level allows, so a degenerate minor (zero-length footprint
-    // axis) falls back to the major one instead of collapsing to mip 0.
-    float foot = (minor > 1.0e-8f ? minor : major) * fp_tex->tex_foot_scale;
-    // log2 goes straight to the hardware math instruction: clang lowers
-    // __builtin_log2f to `llvm.log2.f32`, and clspv maps every `llvm.log2.*`
-    // by name prefix to GLSL.std.450 Log2 (Builtins.cpp:786-788, reached from
-    // Builtins::GetExtInst via the intrinsic's name -- the same mechanism that
-    // already covers llvm.sqrt at Builtins.cpp:720).  The emitted SPIR-V is a
-    // single OpExtInst Log2, never a software approximation.  The mapping table
-    // has llvm.log and llvm.exp/exp2/pow but NO llvm.log10, so routing log2
-    // through log10 would not compile at all.
-    float lod_f = foot > 1.0e-8f
-                      ? __builtin_log2f(foot) + fp_tex->tex_lod_bias
-                      : 0.0f;
-    if (lod_f < 0.0f)
-        lod_f = 0.0f;
-
-    // The level is chosen host-side (FrameParams::tex_mode) so the alternatives
-    // can be compared on real frames without a rebuild.
+    // The filter variant is chosen host-side (FrameParams::tex_mode) so the
+    // alternatives can be compared on real frames without a rebuild: 0 the
+    // full OIIO filter, 1 mip 0 only, 2 nearest level without blending, 3 mip 0
+    // without a chain index.
     const int tex_mode = fp_tex->tex_mode;
     const int use_mips = (tex_mode == 0 || tex_mode == 2) ? 1 : 0;
-    int lod            = 0;
-    float blend        = 0.0f;
     if (use_mips) {
-        lod = floori(lod_f);
-        if (lod > nlv - 1)
-            lod = nlv - 1;
-        if (tex_mode == 0) {
-            // Trilinear: blend towards the next coarser level by the fractional
-            // part of the level.  At the coarsest level there is nothing to
-            // blend with, so the weight drops to zero instead of holding.
-            blend = lod_f - (float)lod;
-            if (blend > 1.0f)
-                blend = 1.0f;
-            if (lod + 1 >= nlv)
-                blend = 0.0f;
-        }
+    // How the CPU filtered this lookup.
+    //
+    // OSL's texture() leaves TextureOpt at its defaults (optexture.cpp:39-43:
+    // swrap/twrap default, mipmode MipModeDefault, interpmode SmartBicubic,
+    // anisotropic 32), so `texture()` on the CPU runs
+    // TextureSystemImpl::texture_lookup (texturesys.cpp:2276), *not* the
+    // trilinear helper.  That path does three things at once:
+    //
+    //  1. ellipse_axes() (texturesys.cpp:2164) turns the (s,t)-vs-(x,y)
+    //     Jacobian into the major/minor axes of the footprint ellipse and its
+    //     orientation theta -- in s/t space, not texel space.
+    //  2. compute_miplevels() (texturesys.cpp:1986) walks the levels until
+    //     `minorlength * minwh[level] <= 1`, then interpolates the last two
+    //     levels with `2*filtwidth_ras - 1` as the blend.  So the level comes
+    //     from the MINOR axis (the sharp direction), never from the major one.
+    //  3. compute_ellipse_sampling() (texturesys.cpp:2217) spreads
+    //     `max(1, 2*aspect - 1)` taps along the MAJOR axis -- up to 63 of them
+    //     at OSL's anisotropic limit of 32 -- each with a Gaussian weight
+    //     normalised over the tap set, each a bilinear/bicubic fetch with
+    //     OIIO's default black wrap.
+    //
+    // All three are reproduced below.  The taps are what the earlier device
+    // code was missing entirely: it averaged one bilinear fetch per level, so
+    // a grazing, elongated footprint only saw its centre, while the CPU keeps
+    // every tap but drops those that fall outside the image (black wrap).  On
+    // render-shaderball the wall's second-bounce footprints are wall-sized and
+    // elongated, most taps land outside the image, and that lost mass is the
+    // ~14% of frame radiance the device used to be too bright by.
+    float ellipse_A = dtdx * dtdx + dtdy * dtdy;
+    float ellipse_B = -2.0f * (dsdx * dtdx + dsdy * dtdy);
+    float ellipse_C = dsdx * dsdx + dsdy * dsdy;
+    float eroot     = __builtin_sqrtf((ellipse_A - ellipse_C)
+                                  * (ellipse_A - ellipse_C)
+                                  + ellipse_B * ellipse_B);
+    float emajor    = __builtin_sqrtf(0.5f * (ellipse_A + ellipse_C + eroot));
+    float eminor    = __builtin_sqrtf(0.5f * (ellipse_A + ellipse_C - eroot));
+    // atan2's mapping to GLSL.std.450 Atan2 goes through the same
+    // llvm.atan2.f32 intrinsic path as sqrt and log2.
+    float etheta = __builtin_atan2f(ellipse_B, ellipse_A - ellipse_C) * 0.5f
+                   + 1.5707963267948966f;  // + pi/2
 
-    float acc0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float acc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for (int lv = lod; lv <= lod + 1 && lv < nlv; ++lv) {
+    // anisotropic_aspect() (texture_pvt.h:494) does not merely clamp the
+    // reported aspect: with `conservative_filter` (the OSL default) it also
+    // *widens* the minor axis so that it is `major/32`, splitting the
+    // difference between over-blurring and aliasing.  It runs before the level
+    // search (texturesys.cpp:2318 then 2322), and the widened minor is what the
+    // level search measures, so the order matters: using the raw minor selects
+    // a finer level than the reference does, and the taps then come from a
+    // different level of the chain.
+    float aspect = eminor > 1.0e-8f ? emajor / eminor : 1.0f;
+    if (aspect < 1.0f)
+        aspect = 1.0f;
+    if (aspect > 1.0e6f)
+        aspect = 1.0e6f;
+    if (aspect > 32.0f) {
+        aspect = 32.0f;
+        emajor = 0.5f * (emajor + eminor * 32.0f);
+        eminor = emajor * (1.0f / 32.0f);
+    }
+
+    // The level pair and its blend, straight from compute_miplevels().  `nlv`
+    // levels of a `w`x`h` chain: level m is (w>>m)x(h>>m), so minwh[m] is the
+    // chain's shortest side at m.  `found` is the first (finest) level whose
+    // minor-axis footprint is down to one texel, or `nlv` if none is.
+    //
+    // Deliberately branch-free: an early `break` (the obvious way to write the
+    // search) makes clspv's optimizer emit a predicated vector loop whose
+    // `llvm.experimental.cttz.elts.i64.v4i1` has no SPIR-V lowering, and the
+    // whole module then fails to compile.  Selects only, and the loop always
+    // runs its 12 or so iterations.
+    const int minwh0 = w < h ? w : h;
+    int found        = nlv;
+    for (int m = 0; m < nlv; ++m) {
+        int minwh_m         = minwh0 >> m;
+        minwh_m             = minwh_m < 1 ? 1 : minwh_m;
+        float filtwidth_ras = eminor * (float)minwh_m;
+        found = (found >= nlv && filtwidth_ras <= 1.0f) ? m : found;
+    }
+    int lv0      = 0;
+    int lv1      = 0;
+    float levw0  = 1.0f;
+    float levw1  = 0.0f;
+    {
+        // Levels past the chain's end clamp to the coarsest one, exactly like
+        // `miplevel[] = nmiplevels - 1` in compute_miplevels().
+        const int m         = found < nlv ? found : nlv - 1;
+        int minwh_m         = minwh0 >> m;
+        minwh_m             = minwh_m < 1 ? 1 : minwh_m;
+        float filtwidth_ras = eminor * (float)minwh_m;
+        float bl            = 2.0f * filtwidth_ras - 1.0f;
+        bl                  = bl < 0.0f ? 0.0f : (bl > 1.0f ? 1.0f : bl);
+        // A single level, full weight: magnification (found == 0, nothing
+        // finer to blend with), nothing found (coarsest), or the nearest-level
+        // debug mode.
+        const bool single = (found == 0) || (found >= nlv) || (tex_mode == 2)
+                            || !(bl > 0.0f);
+        lv0     = single ? m : m - 1;
+        lv1     = single ? m : m;
+        levw0   = single ? 1.0f : 1.0f - bl;
+        levw1   = single ? 0.0f : bl;
+    }
+
+    // Tap set along the major axis, from compute_ellipse_sampling().  The
+    // aspect ratio caps at OSL's anisotropic limit, which bounds nsamples at
+    // 2*32-1 = 63.  The offsets span +-(major-minor): OIIO builds its offsets
+    // from the diametric axes and then halves them, because the derivatives
+    // are pixel-to-pixel.
+    int nsamples = (int)(2.0f * aspect - 1.0f);
+    if (nsamples < 1)
+        nsamples = 1;
+    const float spread  = emajor > eminor ? emajor - eminor : 0.0f;
+    const float smajor  = __builtin_cosf(etheta) * spread;
+    const float tmajor  = __builtin_sinf(etheta) * spread;
+    // Gaussian window over the taps: exp(-2x^2) with x = position*major/LL.
+    const float wscale = spread > 1.0e-8f ? emajor / (2.0f * spread) : 1.0f;
+    float sumw         = 1.0f;  // the 1- and 2-tap cases divide by one
+    if (nsamples > 2) {
+        sumw = 0.0f;
+        for (int i = 0; i < nsamples; ++i) {
+            float x = tap_position(i, nsamples) * wscale;
+            sumw += __builtin_expf(-2.0f * x * x);
+        }
+    }
+
+    // SmartBicubic (texturesys.cpp:2401): bicubic on level 0 (magnification)
+    // and on any level coarser than the natural resolution the derivatives ask
+    // for, bilinear otherwise.  `naturalsres` is what texture_lookup computes
+    // from the raw s and t footprints (texturesys.cpp:2290), and the test
+    // halves it with *integer* division.
+    const float sfilt = __builtin_fabsf(dsdx) > __builtin_fabsf(dsdy)
+                            ? __builtin_fabsf(dsdx)
+                            : __builtin_fabsf(dsdy);
+    const float tfilt = __builtin_fabsf(dtdx) > __builtin_fabsf(dtdy)
+                            ? __builtin_fabsf(dtdx)
+                            : __builtin_fabsf(dtdy);
+    const int nat_s = (int)(1.0f / (sfilt > 1.0e-8f ? sfilt : 1.0e-8f)) / 2;
+    const int nat_t = (int)(1.0f / (tfilt > 1.0e-8f ? tfilt : 1.0e-8f)) / 2;
+
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    // Both levels always run (their weights sum to one, so a zero weight is a
+    // no-op).  Skipping the unused one would need a branch inside the tap
+    // loops, and the loop vectorizer turns a branchy tap loop into a masked
+    // one whose `cttz.elts` intrinsic clspv cannot lower.
+    for (int li = 0; li < 2; ++li) {
+        const float levelweight = li == 0 ? levw0 : levw1;
+        const int lv            = li == 0 ? lv0 : lv1;
         // Levels are stored back to back, each half the size of the one before.
         long long lv_off = tab[slot].offset;
         int lw = w, lh = h;
@@ -924,75 +1120,52 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
             lh = lh > 1 ? lh >> 1 : 1;
         }
         GlobalFloatCPtr lvl = (GlobalFloatCPtr)(block + tex_tab
-                                         + kMaxTextures * 40 + lv_off);
+                                                + kMaxTextures * 40 + lv_off);
 
-        // OIIO's texture coordinates put t=0 at the *bottom* of the image, and
-        // the order the host stores the rows in already matches that, so t
-        // indexes them directly.  Flipping t here was measured to be wrong: it
-        // mirrored the environment map and pushed render-raytypes from
-        // mean 0.0095 up to 0.072.
-        float x  = s * (float)lw - 0.5f;
-        float y  = t * (float)lh - 0.5f;
-        int x0   = floori(x);
-        int y0   = floori(y);
-        float fx = x - (float)x0;
-        float fy = y - (float)y0;
-
-        int xa = clampi(x0, 0, lw - 1), xb = clampi(x0 + 1, 0, lw - 1);
-        int ya = clampi(y0, 0, lh - 1), yb = clampi(y0 + 1, 0, lh - 1);
-
-        GlobalFloatCPtr p00 = lvl + (ya * lw + xa) * tch;
-        GlobalFloatCPtr p10 = lvl + (ya * lw + xb) * tch;
-        GlobalFloatCPtr p01 = lvl + (yb * lw + xa) * tch;
-        GlobalFloatCPtr p11 = lvl + (yb * lw + xb) * tch;
-
-        float* dst = (lv == lod) ? acc0 : acc1;
-        for (int c = 0; c < nchannels; ++c) {
-            // A three-channel texture has no alpha texel; every lookup reports
-            // one, exactly like the host's own RGBA expansion did.
-            float c00 = c < tch ? p00[c] : 1.0f;
-            float c10 = c < tch ? p10[c] : 1.0f;
-            float c01 = c < tch ? p01[c] : 1.0f;
-            float c11 = c < tch ? p11[c] : 1.0f;
-            float top = c00 + (c10 - c00) * fx;
-            float bot = c01 + (c11 - c01) * fx;
-            dst[c]    = top + (bot - top) * fy;
+        // The interpolation choice is per level, not per tap, so it is a plain
+        // branch outside the tap loop.
+        const bool bicubic = (lv == 0) || (lw < nat_s) || (lh < nat_t);
+        if (bicubic) {
+            for (int i = 0; i < nsamples; ++i) {
+                float pos = nsamples > 2
+                                ? tap_position(i, nsamples)
+                                : (nsamples == 2 ? ((i == 0) ? -0.5f : 0.5f)
+                                                 : 0.0f);
+                float x   = pos * wscale;
+                float wgt = nsamples > 2 ? __builtin_expf(-2.0f * x * x) / sumw
+                                         : (nsamples == 2 ? 0.5f : 1.0f);
+                float ts  = s + pos * smajor;
+                float tt  = t + pos * tmajor;
+                for (int c = 0; c < nchannels; ++c)
+                    acc[c] += levelweight * wgt
+                              * bicubic_tap_black(lw, lh, lvl, tch, c, ts, tt);
+            }
+        } else {
+            for (int i = 0; i < nsamples; ++i) {
+                float pos = nsamples > 2
+                                ? tap_position(i, nsamples)
+                                : (nsamples == 2 ? ((i == 0) ? -0.5f : 0.5f)
+                                                 : 0.0f);
+                float x   = pos * wscale;
+                float wgt = nsamples > 2 ? __builtin_expf(-2.0f * x * x) / sumw
+                                         : (nsamples == 2 ? 0.5f : 1.0f);
+                float ts  = s + pos * smajor;
+                float tt  = t + pos * tmajor;
+                for (int c = 0; c < nchannels; ++c)
+                    acc[c] += levelweight * wgt
+                              * bilinear_tap_black(lw, lh, lvl, tch, c, ts, tt);
+            }
         }
     }
-    if (acc1[0] == 0.0f && acc1[1] == 0.0f && acc1[2] == 0.0f && acc1[3] == 0.0f) {
-        // Only one level was sampled; blending against it is a no-op.
-        for (int c = 0; c < 4; ++c)
-            acc1[c] = acc0[c];
-    }
-
     for (int c = 0; c < nchannels; ++c)
-        out[c] = acc0[c] + (acc1[c] - acc0[c]) * blend;
+        out[c] = acc[c];
     } else {
-        // Mip 0 only: bilinear, clamp to edge.
+        // Mip 0 only: one bilinear tap, same black wrap as the blended path.
         GlobalFloatCPtr lvl = (GlobalFloatCPtr)(block + tex_tab
                                          + kMaxTextures * 40
                                          + tab[slot].offset);
-        float x          = s * (float)w - 0.5f;
-        float y          = t * (float)h - 0.5f;
-        int x0           = floori(x);
-        int y0           = floori(y);
-        float fx         = x - (float)x0;
-        float fy         = y - (float)y0;
-        int xa = clampi(x0, 0, w - 1), xb = clampi(x0 + 1, 0, w - 1);
-        int ya = clampi(y0, 0, h - 1), yb = clampi(y0 + 1, 0, h - 1);
-        GlobalFloatCPtr p00 = lvl + (ya * w + xa) * tch;
-        GlobalFloatCPtr p10 = lvl + (ya * w + xb) * tch;
-        GlobalFloatCPtr p01 = lvl + (yb * w + xa) * tch;
-        GlobalFloatCPtr p11 = lvl + (yb * w + xb) * tch;
-        for (int c = 0; c < nchannels; ++c) {
-            float c00 = c < tch ? p00[c] : 1.0f;
-            float c10 = c < tch ? p10[c] : 1.0f;
-            float c01 = c < tch ? p01[c] : 1.0f;
-            float c11 = c < tch ? p11[c] : 1.0f;
-            float top = c00 + (c10 - c00) * fx;
-            float bot = c01 + (c11 - c01) * fx;
-            out[c]    = top + (bot - top) * fy;
-        }
+        for (int c = 0; c < nchannels; ++c)
+            out[c] = bilinear_tap_black(w, h, lvl, tch, c, s, t);
     }
 
     // The derivative outputs are alloca'd by the caller when it asked for
@@ -1049,3 +1222,5 @@ osl_noise_fv (GlobalPtr x_)
 }
 
 }  // extern "C"
+
+

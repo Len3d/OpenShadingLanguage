@@ -6774,8 +6774,24 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                 }
                 r.org    = P;
                 r.dir    = wi;
-                r.radius = ray.radius;
-                r.spread = ray.spread;
+                // The reference carries the footprint radius over from the hit
+                // it just shaded: `const float radius = r.radius + r.spread *
+                // hit.t;` and then `r.radius = radius`
+                // (simpleraytracer.cpp:1082, 1232).  Keeping the segment's
+                // *origin* radius instead makes the footprint only as wide as
+                // this segment's own spread, so paths that already picked up
+                // radius on earlier bounces are under-filtered on the device.
+                r.radius = ray.radius + ray.spread * hit.t;
+                // The lobe's roughness widens the next segment's footprint:
+                // `r.spread = std::max(r.spread, p.roughness)`
+                // (simpleraytracer.cpp:1234).  Dropping it kept the device's
+                // screen-space footprint at the camera's pixel size for the
+                // whole path, so a diffuse bounce (roughness 1.0) sampled its
+                // textures as if it were a camera ray -- and the texture
+                // lookups never reached OIIO's coarse levels or the black-wrap
+                // energy loss the reference sees there.  That, not the filter,
+                // is what made the indirect bounces too bright.
+                r.spread = ray.spread > lobe_rough ? ray.spread : lobe_rough;
                 r.rough  = lobe_rough;
                 r.prev   = hit.id;
                 r.depth  = b + 1;
