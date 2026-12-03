@@ -294,6 +294,44 @@ vk_ifloor (float x)
     return (x < (float)i) ? i - 1 : i;
 }
 
+// imod (oslnoise.h:847-859), with a non-positive period meaning "no period".
+// That is what lets the non-periodic entry points reuse the periodic lattice
+// kernels below instead of carrying a second copy of each.
+VK_NOISE_INLINE int
+vk_imod_or_identity (int a, int p)
+{
+    if (p <= 0)
+        return a;
+    int r = a % p;
+    if (r < 0)
+        r += p;
+    return r;
+}
+
+// PeriodicAdaptionOf::wrap (oslnoise.h:532-539), which is also OIIO::wrap: floor
+// the period, clamp it to one, then subtract the whole multiples.  The host
+// divides in float and floors the quotient, so the division has to stay a float
+// division here -- folding it into an integer modulo would round differently for
+// non-integer coordinates.
+VK_NOISE_INLINE float
+vk_period_wrap (float s, float p)
+{
+    p = __builtin_floorf (p);
+    if (p < 1.0f)
+        p = 1.0f;
+    return s - p * __builtin_floorf (s / p);
+}
+
+// HashScalarPeriodic's constructor (oslnoise.h:1163-1180): the period as an
+// integer, at least one.  Used where the coordinate itself is not wrapped -- the
+// perlin fields reduce only the lattice keys.
+VK_NOISE_INLINE int
+vk_period_int (float p)
+{
+    int pi = vk_ifloor (p);
+    return pi < 1 ? 1 : pi;
+}
+
 VK_NOISE_INLINE unsigned
 vk_rotl32 (unsigned x, int k)
 {
@@ -384,12 +422,26 @@ vk_lattice_hash_ch (int x, int y, int z, int ch)
     return ch <= 0 ? h : (int)(((unsigned)h >> (8 * ch)) & 0xFFu);
 }
 
+// The same with the keys taken modulo the periods first -- PeriodicNoise's
+// lattice (HashScalarPeriodic / HashVectorPeriodic, oslnoise.h:1197-1203 and
+// 1273-1277).  A non-positive period means "no period" (see vk_imod_or_identity).
+VK_NOISE_INLINE int
+vk_lattice_hash3_pch (int x, int y, int z, int px, int py, int pz, int ch)
+{
+    return vk_lattice_hash_ch (vk_imod_or_identity (x, px),
+                               vk_imod_or_identity (y, py),
+                               vk_imod_or_identity (z, pz), ch);
+}
+
 // The 3D perlin kernel of NoiseImpl, i.e. oslnoise.h:1631-1646, for output
 // channel `ch`.  ch == 0 is the scalar field (`osl_noise_fv`); ch 1 and 2 are
 // the other two channels of the vector-valued field (oslnoise.h:1911-1941),
 // which grade the same lattice corners with their own 8-bit hash keys.
+// `px`/`py`/`pz` reduce the corners modulo the periods when they are positive;
+// zero means the ordinary, non-periodic field.
 VK_NOISE_INLINE VKDual
-vk_noise_perlin3_ch (VKDual x, VKDual y, VKDual z, int ch)
+vk_noise_perlin3_ch (VKDual x, VKDual y, VKDual z, int px, int py, int pz,
+                     int ch)
 {
     int X          = vk_ifloor (x.val);
     int Y          = vk_ifloor (y.val);
@@ -404,21 +456,30 @@ vk_noise_perlin3_ch (VKDual x, VKDual y, VKDual z, int ch)
     VKDual v       = vk_noise_fade (fy);
     VKDual w       = vk_noise_fade (fz);
 
-    VKDual v000 = vk_noise_grad (vk_lattice_hash_ch (X, Y, Z, ch), fx, fy, fz);
-    VKDual v100 = vk_noise_grad (vk_lattice_hash_ch (X + 1, Y, Z, ch), fx1, fy,
-                                 fz);
-    VKDual v010 = vk_noise_grad (vk_lattice_hash_ch (X, Y + 1, Z, ch), fx, fy1,
-                                 fz);
-    VKDual v110 = vk_noise_grad (vk_lattice_hash_ch (X + 1, Y + 1, Z, ch), fx1,
-                                 fy1, fz);
-    VKDual v001 = vk_noise_grad (vk_lattice_hash_ch (X, Y, Z + 1, ch), fx, fy,
-                                 fz1);
-    VKDual v101 = vk_noise_grad (vk_lattice_hash_ch (X + 1, Y, Z + 1, ch), fx1,
-                                 fy, fz1);
-    VKDual v011 = vk_noise_grad (vk_lattice_hash_ch (X, Y + 1, Z + 1, ch), fx,
-                                 fy1, fz1);
-    VKDual v111 = vk_noise_grad (vk_lattice_hash_ch (X + 1, Y + 1, Z + 1, ch),
-                                 fx1, fy1, fz1);
+    VKDual v000
+        = vk_noise_grad (vk_lattice_hash3_pch (X, Y, Z, px, py, pz, ch), fx,
+                         fy, fz);
+    VKDual v100
+        = vk_noise_grad (vk_lattice_hash3_pch (X + 1, Y, Z, px, py, pz, ch),
+                         fx1, fy, fz);
+    VKDual v010
+        = vk_noise_grad (vk_lattice_hash3_pch (X, Y + 1, Z, px, py, pz, ch), fx,
+                         fy1, fz);
+    VKDual v110
+        = vk_noise_grad (vk_lattice_hash3_pch (X + 1, Y + 1, Z, px, py, pz, ch),
+                         fx1, fy1, fz);
+    VKDual v001
+        = vk_noise_grad (vk_lattice_hash3_pch (X, Y, Z + 1, px, py, pz, ch), fx,
+                         fy, fz1);
+    VKDual v101
+        = vk_noise_grad (vk_lattice_hash3_pch (X + 1, Y, Z + 1, px, py, pz, ch),
+                         fx1, fy, fz1);
+    VKDual v011
+        = vk_noise_grad (vk_lattice_hash3_pch (X, Y + 1, Z + 1, px, py, pz, ch),
+                         fx, fy1, fz1);
+    VKDual v111 = vk_noise_grad (
+        vk_lattice_hash3_pch (X + 1, Y + 1, Z + 1, px, py, pz, ch), fx1, fy1,
+        fz1);
 
     return vk_dual_mulf (
         vk_noise_trilerp (v000, v100, v010, v110, v001, v101, v011, v111, u,
@@ -430,7 +491,7 @@ vk_noise_perlin3_ch (VKDual x, VKDual y, VKDual z, int ch)
 VK_NOISE_INLINE VKDual
 vk_noise_perlin3 (VKDual x, VKDual y, VKDual z)
 {
-    return vk_noise_perlin3_ch (x, y, z, 0);
+    return vk_noise_perlin3_ch (x, y, z, 0, 0, 0, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +545,15 @@ vk_lattice_hash2_ch (int x, int y, int ch)
     return (int)((h >> (unsigned)(8 * ch)) & 0xFFu);
 }
 
+// The same with the keys reduced modulo the periods first (HashScalarPeriodic
+// / HashVectorPeriodic, oslnoise.h:1190-1195 and 1268-1271).
+VK_NOISE_INLINE int
+vk_lattice_hash2_pch (int x, int y, int px, int py, int ch)
+{
+    return vk_lattice_hash2_ch (vk_imod_or_identity (x, px),
+                                vk_imod_or_identity (y, py), ch);
+}
+
 // bits_to_01 (oslnoise.h:135): a full 32-bit hash mapped onto [0,1].
 VK_NOISE_INLINE float
 vk_bits_to_01 (unsigned bits)
@@ -526,7 +596,7 @@ vk_noise_grad2 (int hash, float x, float y)
 
 // perlin (float&, HashScalar|HashVector, x, y): oslnoise.h:1338-1376.
 VK_NOISE_INLINE float
-vk_noise_perlin2 (float x, float y, int ch)
+vk_noise_perlin2 (float x, float y, int px, int py, int ch)
 {
     int X    = vk_ifloor (x);
     int Y    = vk_ifloor (y);
@@ -536,12 +606,12 @@ vk_noise_perlin2 (float x, float y, int ch)
     float u = vk_noise_fade1 (fx);
     float v = vk_noise_fade1 (fy);
 
-    float v00 = vk_noise_grad2 (vk_lattice_hash2_ch (X, Y, ch), fx, fy);
-    float v10 = vk_noise_grad2 (vk_lattice_hash2_ch (X + 1, Y, ch), fx - 1.0f,
-                                fy);
-    float v01 = vk_noise_grad2 (vk_lattice_hash2_ch (X, Y + 1, ch), fx,
+    float v00 = vk_noise_grad2 (vk_lattice_hash2_pch (X, Y, px, py, ch), fx, fy);
+    float v10 = vk_noise_grad2 (vk_lattice_hash2_pch (X + 1, Y, px, py, ch),
+                                fx - 1.0f, fy);
+    float v01 = vk_noise_grad2 (vk_lattice_hash2_pch (X, Y + 1, px, py, ch), fx,
                                 fy - 1.0f);
-    float v11 = vk_noise_grad2 (vk_lattice_hash2_ch (X + 1, Y + 1, ch),
+    float v11 = vk_noise_grad2 (vk_lattice_hash2_pch (X + 1, Y + 1, px, py, ch),
                                 fx - 1.0f, fy - 1.0f);
 
     return 0.6616f * vk_noise_bilerp (v00, v10, v01, v11, u, v);
@@ -744,10 +814,28 @@ vk_lattice_hash1_ch (int x, int ch)
     return ch < 0 ? (int)h : (int)((h >> (unsigned)(8 * ch)) & 0xFFu);
 }
 
+// The same with the keys reduced modulo the periods first.
+VK_NOISE_INLINE int
+vk_lattice_hash1_pch (int x, int px, int ch)
+{
+    return vk_lattice_hash1_ch (vk_imod_or_identity (x, px), ch);
+}
+
 VK_NOISE_INLINE int
 vk_lattice_hash4_ch (int x, int y, int z, int w, int ch)
 {
     unsigned h = vk_lattice_hash4 (x, y, z, w);
+    return ch < 0 ? (int)h : (int)((h >> (unsigned)(8 * ch)) & 0xFFu);
+}
+
+VK_NOISE_INLINE int
+vk_lattice_hash4_pch (int x, int y, int z, int w, int px, int py, int pz, int pw,
+                      int ch)
+{
+    unsigned h = vk_lattice_hash4 (vk_imod_or_identity (x, px),
+                                   vk_imod_or_identity (y, py),
+                                   vk_imod_or_identity (z, pz),
+                                   vk_imod_or_identity (w, pw));
     return ch < 0 ? (int)h : (int)((h >> (unsigned)(8 * ch)) & 0xFFu);
 }
 
@@ -871,14 +959,14 @@ vk_noise_trilerp1 (float v0, float v1, float v2, float v3, float v4, float v5,
 // perlin (float&, HashScalar|HashVector, x): oslnoise.h:1327-1335 with
 // grad at 927-932 and scale1 = 0.2500 (oslnoise.h:1035).
 VK_NOISE_INLINE float
-vk_noise_perlin1 (float x, int ch)
+vk_noise_perlin1 (float x, int px, int ch)
 {
     int X    = vk_ifloor (x);
     float fx = x - (float)X;
     float u  = vk_noise_fade1 (fx);
 
-    float g0 = vk_noise_grad1 (vk_lattice_hash1_ch (X, ch), fx);
-    float g1 = vk_noise_grad1 (vk_lattice_hash1_ch (X + 1, ch), fx - 1.0f);
+    float g0 = vk_noise_grad1 (vk_lattice_hash1_pch (X, px, ch), fx);
+    float g1 = vk_noise_grad1 (vk_lattice_hash1_pch (X + 1, px, ch), fx - 1.0f);
 
     // OIIO::lerp is v0*(1-x) + v1*x (fmath.h:404-409), not v0+x*(v1-v0).
     return 0.25f * (g0 * (1.0f - u) + g1 * u);
@@ -888,7 +976,8 @@ vk_noise_perlin1 (float x, int ch)
 // 970-977 and scale4 = 0.8344 (oslnoise.h:1041).  Sixteen lattice corners,
 // trilinear in the first three axes, linear in the fourth.
 VK_NOISE_INLINE float
-vk_noise_perlin4 (float x, float y, float z, float w, int ch)
+vk_noise_perlin4 (float x, float y, float z, float w, int px, int py, int pz,
+                  int pw, int ch)
 {
     int X     = vk_ifloor (x);
     int Y     = vk_ifloor (y);
@@ -908,25 +997,25 @@ vk_noise_perlin4 (float x, float y, float z, float w, int ch)
     float fw1 = fw - 1.0f;
 
     float a = vk_noise_trilerp1 (
-        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y, Z, W, ch), fx, fy, fz, fw),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y, Z, W, ch), fx1, fy, fz, fw),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y + 1, Z, W, ch), fx, fy1, fz, fw),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y + 1, Z, W, ch), fx1, fy1, fz, fw),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y, Z + 1, W, ch), fx, fy, fz1, fw),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y, Z + 1, W, ch), fx1, fy, fz1, fw),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y + 1, Z + 1, W, ch), fx, fy1, fz1, fw),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y + 1, Z + 1, W, ch), fx1, fy1, fz1, fw),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X, Y, Z, W, px, py, pz, pw, ch), fx, fy, fz, fw),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X + 1, Y, Z, W, px, py, pz, pw, ch), fx1, fy, fz, fw),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X, Y + 1, Z, W, px, py, pz, pw, ch), fx, fy1, fz, fw),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X + 1, Y + 1, Z, W, px, py, pz, pw, ch), fx1, fy1, fz, fw),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X, Y, Z + 1, W, px, py, pz, pw, ch), fx, fy, fz1, fw),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X + 1, Y, Z + 1, W, px, py, pz, pw, ch), fx1, fy, fz1, fw),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X, Y + 1, Z + 1, W, px, py, pz, pw, ch), fx, fy1, fz1, fw),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X + 1, Y + 1, Z + 1, W, px, py, pz, pw, ch), fx1, fy1, fz1, fw),
         u, v, t);
 
     float b = vk_noise_trilerp1 (
-        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y, Z, W + 1, ch), fx, fy, fz, fw1),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y, Z, W + 1, ch), fx1, fy, fz, fw1),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y + 1, Z, W + 1, ch), fx, fy1, fz, fw1),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y + 1, Z, W + 1, ch), fx1, fy1, fz, fw1),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y, Z + 1, W + 1, ch), fx, fy, fz1, fw1),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y, Z + 1, W + 1, ch), fx1, fy, fz1, fw1),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y + 1, Z + 1, W + 1, ch), fx, fy1, fz1, fw1),
-        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y + 1, Z + 1, W + 1, ch), fx1, fy1, fz1, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X, Y, Z, W + 1, px, py, pz, pw, ch), fx, fy, fz, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X + 1, Y, Z, W + 1, px, py, pz, pw, ch), fx1, fy, fz, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X, Y + 1, Z, W + 1, px, py, pz, pw, ch), fx, fy1, fz, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X + 1, Y + 1, Z, W + 1, px, py, pz, pw, ch), fx1, fy1, fz, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X, Y, Z + 1, W + 1, px, py, pz, pw, ch), fx, fy, fz1, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X + 1, Y, Z + 1, W + 1, px, py, pz, pw, ch), fx1, fy, fz1, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X, Y + 1, Z + 1, W + 1, px, py, pz, pw, ch), fx, fy1, fz1, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_pch (X + 1, Y + 1, Z + 1, W + 1, px, py, pz, pw, ch), fx1, fy1, fz1, fw1),
         u, v, t);
 
     return 0.8344f * (a * (1.0f - s) + b * s);
@@ -2234,7 +2323,7 @@ osl_snoise_vv (GlobalPtr r_, GlobalPtr x_)
     VKDual py = vk_dual (x[1], 0.0f, 0.0f);
     VKDual pz = vk_dual (x[2], 0.0f, 0.0f);
     for (int c = 0; c < 3; ++c)
-        r[c] = vk_noise_perlin3_ch (px, py, pz, c).val;
+        r[c] = vk_noise_perlin3_ch (px, py, pz, 0, 0, 0, c).val;
 }
 
 
@@ -2250,7 +2339,7 @@ osl_noise_vv (GlobalPtr r_, GlobalPtr x_)
     VKDual py = vk_dual (x[1], 0.0f, 0.0f);
     VKDual pz = vk_dual (x[2], 0.0f, 0.0f);
     for (int c = 0; c < 3; ++c)
-        r[c] = 0.5f * (vk_noise_perlin3_ch (px, py, pz, c).val + 1.0f);
+        r[c] = 0.5f * (vk_noise_perlin3_ch (px, py, pz, 0, 0, 0, c).val + 1.0f);
 }
 
 
@@ -2271,7 +2360,7 @@ osl_noise_vff (GlobalPtr r_, float x, float y)
 {
     GlobalFloatPtr r = (GlobalFloatPtr)r_;
     for (int c = 0; c < 3; ++c)
-        r[c] = 0.5f * (vk_noise_perlin2 (x, y, c) + 1.0f);
+        r[c] = 0.5f * (vk_noise_perlin2 (x, y, 0, 0, c) + 1.0f);
 }
 
 
@@ -2281,7 +2370,7 @@ osl_snoise_vff (GlobalPtr r_, float x, float y)
 {
     GlobalFloatPtr r = (GlobalFloatPtr)r_;
     for (int c = 0; c < 3; ++c)
-        r[c] = vk_noise_perlin2 (x, y, c);
+        r[c] = vk_noise_perlin2 (x, y, 0, 0, c);
 }
 
 
@@ -2342,28 +2431,28 @@ osl_usimplexnoise_vff (GlobalPtr r_, float x, float y)
 float
 osl_noise_ff (float x)
 {
-    return 0.5f * (vk_noise_perlin1 (x, -1) + 1.0f);
+    return 0.5f * (vk_noise_perlin1 (x, 0, -1) + 1.0f);
 }
 
 /// `snoise("perlin", s)`: signed 1D perlin, [-1,1].
 float
 osl_snoise_ff (float x)
 {
-    return vk_noise_perlin1 (x, -1);
+    return vk_noise_perlin1 (x, 0, -1);
 }
 
 /// `noise("uperlin", s, t)`.
 float
 osl_noise_fff (float x, float y)
 {
-    return 0.5f * (vk_noise_perlin2 (x, y, -1) + 1.0f);
+    return 0.5f * (vk_noise_perlin2 (x, y, 0, 0, -1) + 1.0f);
 }
 
 /// `snoise("perlin", s, t)`.
 float
 osl_snoise_fff (float x, float y)
 {
-    return vk_noise_perlin2 (x, y, -1);
+    return vk_noise_perlin2 (x, y, 0, 0, -1);
 }
 
 /// `noise("uperlin", P, t)`: 4D unsigned perlin.
@@ -2371,7 +2460,7 @@ float
 osl_noise_fvf (GlobalPtr x_, float w)
 {
     const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
-    return 0.5f * (vk_noise_perlin4 (x[0], x[1], x[2], w, -1) + 1.0f);
+    return 0.5f * (vk_noise_perlin4 (x[0], x[1], x[2], w, 0, 0, 0, 0, -1) + 1.0f);
 }
 
 /// `snoise("perlin", P, t)`.
@@ -2379,7 +2468,7 @@ float
 osl_snoise_fvf (GlobalPtr x_, float w)
 {
     const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
-    return vk_noise_perlin4 (x[0], x[1], x[2], w, -1);
+    return vk_noise_perlin4 (x[0], x[1], x[2], w, 0, 0, 0, 0, -1);
 }
 
 /// `noise("uperlin", s)` with a color result.
@@ -2388,7 +2477,7 @@ osl_noise_vf (GlobalPtr r_, float x)
 {
     GlobalFloatPtr r = (GlobalFloatPtr)r_;
     for (int c = 0; c < 3; ++c)
-        r[c] = 0.5f * (vk_noise_perlin1 (x, c) + 1.0f);
+        r[c] = 0.5f * (vk_noise_perlin1 (x, 0, c) + 1.0f);
 }
 
 /// `snoise("perlin", s)` with a color result.
@@ -2397,7 +2486,7 @@ osl_snoise_vf (GlobalPtr r_, float x)
 {
     GlobalFloatPtr r = (GlobalFloatPtr)r_;
     for (int c = 0; c < 3; ++c)
-        r[c] = vk_noise_perlin1 (x, c);
+        r[c] = vk_noise_perlin1 (x, 0, c);
 }
 
 /// `noise("uperlin", P, t)` with a color result: 4D perlin.
@@ -2407,7 +2496,7 @@ osl_noise_vvf (GlobalPtr r_, GlobalPtr x_, float w)
     const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
     GlobalFloatPtr r        = (GlobalFloatPtr)r_;
     for (int c = 0; c < 3; ++c)
-        r[c] = 0.5f * (vk_noise_perlin4 (x[0], x[1], x[2], w, c) + 1.0f);
+        r[c] = 0.5f * (vk_noise_perlin4 (x[0], x[1], x[2], w, 0, 0, 0, 0, c) + 1.0f);
 }
 
 /// `snoise("perlin", P, t)` with a color result.
@@ -2417,7 +2506,7 @@ osl_snoise_vvf (GlobalPtr r_, GlobalPtr x_, float w)
     const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
     GlobalFloatPtr r        = (GlobalFloatPtr)r_;
     for (int c = 0; c < 3; ++c)
-        r[c] = vk_noise_perlin4 (x[0], x[1], x[2], w, c);
+        r[c] = vk_noise_perlin4 (x[0], x[1], x[2], w, 0, 0, 0, 0, c);
 }
 
 // ---- CellNoise (oslnoise.h:462-469): floor, hash, [0,1] -------------------
@@ -2785,6 +2874,442 @@ osl_unullnoise_vvf (GlobalPtr r_, GlobalPtr /*x_*/, float /*w*/)
     GlobalFloatPtr r = (GlobalFloatPtr)r_;
     for (int c = 0; c < 3; ++c)
         r[c] = 0.5f;
+}
+
+// ---------------------------------------------------------------------------
+// The periodic family: pnoise / psnoise / pcellnoise / phashnoise
+// ---------------------------------------------------------------------------
+//
+// opnoise.cpp's PNOISE_IMPL (opnoise.cpp:276-324) emits a different matrix from
+// NOISE_IMPL, because the period is an argument rather than a property of the
+// noise type:
+//
+//   _fff    float <- x, px                              scalar, 1D
+//   _fffff  float <- x, y, px, py                       scalar, 2D
+//   _fvv    float <- point P, point Pper                 scalar, 3D
+//   _fvfvf  float <- P, float t, Pper, float tper        scalar, 4D
+//   _vff    color <- x, px
+//   _vffff  color <- x, y, px, py
+//   _vvv    color <- P, Pper
+//   _vvfvf  color <- P, t, Pper, tper
+//
+// Two different notions of "periodic" share that matrix.  The cell and hash
+// fields wrap the *coordinates* in float and then hash the wrapped value
+// (PeriodicAdaptionOf, oslnoise.h:482-548) -- for hash noise the wrap therefore
+// changes the bits that get hashed, so the wrap has to be bit-exact.  The
+// perlin fields keep the coordinates untouched and reduce only the lattice
+// *keys* modulo the period with imod (HashScalarPeriodic /
+// HashVectorPeriodic, oslnoise.h:1158-1284): the fade curve integrates to zero
+// over one period, which is what makes the field seamless, and wrapping the
+// coordinate instead would bend the gradient near the boundary.
+
+// pnoise / psnoise: the perlin kernels with the period folded into the keys.
+VK_NOISE_INLINE float
+vk_noise_perlin1_p (float x, float px, int ch)
+{
+    return vk_noise_perlin1 (x, vk_period_int (px), ch);
+}
+
+VK_NOISE_INLINE float
+vk_noise_perlin2_p (float x, float y, float px, float py, int ch)
+{
+    return vk_noise_perlin2 (x, y, vk_period_int (px), vk_period_int (py), ch);
+}
+
+VK_NOISE_INLINE VKDual
+vk_noise_perlin3_p (VKDual x, VKDual y, VKDual z, float px, float py, float pz,
+                    int ch)
+{
+    return vk_noise_perlin3_ch (x, y, z, vk_period_int (px),
+                                vk_period_int (py), vk_period_int (pz), ch);
+}
+
+VK_NOISE_INLINE float
+vk_noise_perlin4_p (float x, float y, float z, float w, float px, float py,
+                    float pz, float pw, int ch)
+{
+    return vk_noise_perlin4 (x, y, z, w, vk_period_int (px),
+                             vk_period_int (py), vk_period_int (pz),
+                             vk_period_int (pw), ch);
+}
+
+// pcellnoise / phashnoise: wrap, then the ordinary cell / hash kernels.
+VK_NOISE_INLINE float
+vk_noise_pcell1 (float x, float px, int ch)
+{
+    return vk_noise_cell1 (vk_period_wrap (x, px), ch);
+}
+
+VK_NOISE_INLINE float
+vk_noise_pcell2 (float x, float y, float px, float py, int ch)
+{
+    return vk_noise_cell2 (vk_period_wrap (x, px), vk_period_wrap (y, py), ch);
+}
+
+VK_NOISE_INLINE float
+vk_noise_pcell3 (float x, float y, float z, float px, float py, float pz, int ch)
+{
+    return vk_noise_cell3 (vk_period_wrap (x, px), vk_period_wrap (y, py),
+                           vk_period_wrap (z, pz), ch);
+}
+
+VK_NOISE_INLINE float
+vk_noise_pcell4 (float x, float y, float z, float w, float px, float py,
+                 float pz, float pw, int ch)
+{
+    return vk_noise_cell4 (vk_period_wrap (x, px), vk_period_wrap (y, py),
+                           vk_period_wrap (z, pz), vk_period_wrap (w, pw), ch);
+}
+
+VK_NOISE_INLINE float
+vk_noise_phash1 (float x, float px, int ch)
+{
+    return vk_noise_hash1 (vk_period_wrap (x, px), ch);
+}
+
+VK_NOISE_INLINE float
+vk_noise_phash2 (float x, float y, float px, float py, int ch)
+{
+    return vk_noise_hash2 (vk_period_wrap (x, px), vk_period_wrap (y, py), ch);
+}
+
+VK_NOISE_INLINE float
+vk_noise_phash3 (float x, float y, float z, float px, float py, float pz, int ch)
+{
+    return vk_noise_hash3 (vk_period_wrap (x, px), vk_period_wrap (y, py),
+                           vk_period_wrap (z, pz), ch);
+}
+
+VK_NOISE_INLINE float
+vk_noise_phash4 (float x, float y, float z, float w, float px, float py,
+                 float pz, float pw, int ch)
+{
+    return vk_noise_hash4 (vk_period_wrap (x, px), vk_period_wrap (y, py),
+                           vk_period_wrap (z, pz), vk_period_wrap (w, pw), ch);
+}
+
+// ---- pnoise: periodic perlin, remapped to [0,1] (oslnoise.h:2534-2580) ------
+
+/// `pnoise("pnoise", s, sper)` / `pnoise("uperlin", s, sper)`.
+float
+osl_pnoise_fff (float x, float px)
+{
+    return 0.5f * (vk_noise_perlin1_p (x, px, -1) + 1.0f);
+}
+
+/// `pnoise("pnoise", s, t, sper, tper)`.
+float
+osl_pnoise_fffff (float x, float y, float px, float py)
+{
+    return 0.5f * (vk_noise_perlin2_p (x, y, px, py, -1) + 1.0f);
+}
+
+/// `pnoise("pnoise", P, Pper)`.
+float
+osl_pnoise_fvv (GlobalPtr x_, GlobalPtr px_)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    VKDual q = vk_noise_perlin3_p (vk_dual (x[0], 0.0f, 0.0f),
+                                   vk_dual (x[1], 0.0f, 0.0f),
+                                   vk_dual (x[2], 0.0f, 0.0f), pp[0], pp[1],
+                                   pp[2], -1);
+    return 0.5f * (q.val + 1.0f);
+}
+
+/// `pnoise("pnoise", P, t, Pper, tper)`.
+float
+osl_pnoise_fvfvf (GlobalPtr x_, float y, GlobalPtr px_, float py)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    return 0.5f
+           * (vk_noise_perlin4_p (x[0], x[1], x[2], y, pp[0], pp[1], pp[2], py,
+                                  -1)
+              + 1.0f);
+}
+
+/// `pnoise("pnoise", s, sper)` with a color result.
+void
+osl_pnoise_vff (GlobalPtr r_, float x, float px)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f * (vk_noise_perlin1_p (x, px, c) + 1.0f);
+}
+
+/// `pnoise("pnoise", s, t, sper, tper)` with a color result.
+void
+osl_pnoise_vffff (GlobalPtr r_, float x, float y, float px, float py)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f * (vk_noise_perlin2_p (x, y, px, py, c) + 1.0f);
+}
+
+/// `pnoise("pnoise", P, Pper)` with a color result.
+void
+osl_pnoise_vvv (GlobalPtr r_, GlobalPtr x_, GlobalPtr px_)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    GlobalFloatPtr r         = (GlobalFloatPtr)r_;
+    VKDual qx = vk_dual (x[0], 0.0f, 0.0f);
+    VKDual qy = vk_dual (x[1], 0.0f, 0.0f);
+    VKDual qz = vk_dual (x[2], 0.0f, 0.0f);
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f
+               * (vk_noise_perlin3_p (qx, qy, qz, pp[0], pp[1], pp[2], c).val
+                  + 1.0f);
+}
+
+/// `pnoise("pnoise", P, t, Pper, tper)` with a color result.
+void
+osl_pnoise_vvfvf (GlobalPtr r_, GlobalPtr x_, float y, GlobalPtr px_, float py)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    GlobalFloatPtr r         = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f
+               * (vk_noise_perlin4_p (x[0], x[1], x[2], y, pp[0], pp[1], pp[2],
+                                      py, c)
+                  + 1.0f);
+}
+
+// ---- psnoise: periodic perlin, signed (oslnoise.h:2656-2697) ---------------
+
+/// `pnoise("psnoise", s, sper)` / `pnoise("perlin", s, sper)`.
+float
+osl_psnoise_fff (float x, float px)
+{
+    return vk_noise_perlin1_p (x, px, -1);
+}
+
+/// `pnoise("psnoise", s, t, sper, tper)`.
+float
+osl_psnoise_fffff (float x, float y, float px, float py)
+{
+    return vk_noise_perlin2_p (x, y, px, py, -1);
+}
+
+/// `pnoise("psnoise", P, Pper)`.
+float
+osl_psnoise_fvv (GlobalPtr x_, GlobalPtr px_)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    return vk_noise_perlin3_p (vk_dual (x[0], 0.0f, 0.0f),
+                               vk_dual (x[1], 0.0f, 0.0f),
+                               vk_dual (x[2], 0.0f, 0.0f), pp[0], pp[1], pp[2],
+                               -1)
+               .val;
+}
+
+/// `pnoise("psnoise", P, t, Pper, tper)`.
+float
+osl_psnoise_fvfvf (GlobalPtr x_, float y, GlobalPtr px_, float py)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    return vk_noise_perlin4_p (x[0], x[1], x[2], y, pp[0], pp[1], pp[2], py,
+                               -1);
+}
+
+/// `pnoise("psnoise", s, sper)` with a color result.
+void
+osl_psnoise_vff (GlobalPtr r_, float x, float px)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_perlin1_p (x, px, c);
+}
+
+/// `pnoise("psnoise", s, t, sper, tper)` with a color result.
+void
+osl_psnoise_vffff (GlobalPtr r_, float x, float y, float px, float py)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_perlin2_p (x, y, px, py, c);
+}
+
+/// `pnoise("psnoise", P, Pper)` with a color result.
+void
+osl_psnoise_vvv (GlobalPtr r_, GlobalPtr x_, GlobalPtr px_)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    GlobalFloatPtr r         = (GlobalFloatPtr)r_;
+    VKDual qx = vk_dual (x[0], 0.0f, 0.0f);
+    VKDual qy = vk_dual (x[1], 0.0f, 0.0f);
+    VKDual qz = vk_dual (x[2], 0.0f, 0.0f);
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_perlin3_p (qx, qy, qz, pp[0], pp[1], pp[2], c).val;
+}
+
+/// `pnoise("psnoise", P, t, Pper, tper)` with a color result.
+void
+osl_psnoise_vvfvf (GlobalPtr r_, GlobalPtr x_, float y, GlobalPtr px_, float py)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    GlobalFloatPtr r         = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_perlin4_p (x[0], x[1], x[2], y, pp[0], pp[1], pp[2], py,
+                                   c);
+}
+
+// ---- pcellnoise: periodic cell noise (oslnoise.h:550, 490-529) ------------
+
+/// `pnoise("cell", s, sper)`.
+float
+osl_pcellnoise_fff (float x, float px)
+{
+    return vk_noise_pcell1 (x, px, -1);
+}
+
+/// `pnoise("cell", s, t, sper, tper)`.
+float
+osl_pcellnoise_fffff (float x, float y, float px, float py)
+{
+    return vk_noise_pcell2 (x, y, px, py, -1);
+}
+
+/// `pnoise("cell", P, Pper)`.
+float
+osl_pcellnoise_fvv (GlobalPtr x_, GlobalPtr px_)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    return vk_noise_pcell3 (x[0], x[1], x[2], pp[0], pp[1], pp[2], -1);
+}
+
+/// `pnoise("cell", P, t, Pper, tper)`.
+float
+osl_pcellnoise_fvfvf (GlobalPtr x_, float y, GlobalPtr px_, float py)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    return vk_noise_pcell4 (x[0], x[1], x[2], y, pp[0], pp[1], pp[2], py, -1);
+}
+
+/// `pnoise("cell", s, sper)` with a color result.
+void
+osl_pcellnoise_vff (GlobalPtr r_, float x, float px)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_pcell1 (x, px, c);
+}
+
+/// `pnoise("cell", s, t, sper, tper)` with a color result.
+void
+osl_pcellnoise_vffff (GlobalPtr r_, float x, float y, float px, float py)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_pcell2 (x, y, px, py, c);
+}
+
+/// `pnoise("cell", P, Pper)` with a color result.
+void
+osl_pcellnoise_vvv (GlobalPtr r_, GlobalPtr x_, GlobalPtr px_)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    GlobalFloatPtr r         = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_pcell3 (x[0], x[1], x[2], pp[0], pp[1], pp[2], c);
+}
+
+/// `pnoise("cell", P, t, Pper, tper)` with a color result.
+void
+osl_pcellnoise_vvfvf (GlobalPtr r_, GlobalPtr x_, float y, GlobalPtr px_,
+                      float py)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    GlobalFloatPtr r         = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_pcell4 (x[0], x[1], x[2], y, pp[0], pp[1], pp[2], py,
+                                c);
+}
+
+// ---- phashnoise: periodic hash noise (oslnoise.h:551, 490-529) -------------
+
+/// `pnoise("hash", s, sper)`.
+float
+osl_phashnoise_fff (float x, float px)
+{
+    return vk_noise_phash1 (x, px, -1);
+}
+
+/// `pnoise("hash", s, t, sper, tper)`.
+float
+osl_phashnoise_fffff (float x, float y, float px, float py)
+{
+    return vk_noise_phash2 (x, y, px, py, -1);
+}
+
+/// `pnoise("hash", P, Pper)`.
+float
+osl_phashnoise_fvv (GlobalPtr x_, GlobalPtr px_)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    return vk_noise_phash3 (x[0], x[1], x[2], pp[0], pp[1], pp[2], -1);
+}
+
+/// `pnoise("hash", P, t, Pper, tper)`.
+float
+osl_phashnoise_fvfvf (GlobalPtr x_, float y, GlobalPtr px_, float py)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    return vk_noise_phash4 (x[0], x[1], x[2], y, pp[0], pp[1], pp[2], py, -1);
+}
+
+/// `pnoise("hash", s, sper)` with a color result.
+void
+osl_phashnoise_vff (GlobalPtr r_, float x, float px)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_phash1 (x, px, c);
+}
+
+/// `pnoise("hash", s, t, sper, tper)` with a color result.
+void
+osl_phashnoise_vffff (GlobalPtr r_, float x, float y, float px, float py)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_phash2 (x, y, px, py, c);
+}
+
+/// `pnoise("hash", P, Pper)` with a color result.
+void
+osl_phashnoise_vvv (GlobalPtr r_, GlobalPtr x_, GlobalPtr px_)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    GlobalFloatPtr r         = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_phash3 (x[0], x[1], x[2], pp[0], pp[1], pp[2], c);
+}
+
+/// `pnoise("hash", P, t, Pper, tper)` with a color result.
+void
+osl_phashnoise_vvfvf (GlobalPtr r_, GlobalPtr x_, float y, GlobalPtr px_,
+                      float py)
+{
+    const GlobalFloatCPtr x  = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr pp = (const GlobalFloatCPtr)px_;
+    GlobalFloatPtr r         = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_phash4 (x[0], x[1], x[2], y, pp[0], pp[1], pp[2], py,
+                                c);
 }
 
 // ---------------------------------------------------------------------------
@@ -3445,8 +3970,8 @@ vk_noise_v (float x, float y, int ch, int kind)
     if (kind == 4)  // usimplex
         return 0.5f * (vk_noise_simplex2 (x, y, ch) + 1.0f);
     if (kind == 1)  // signed perlin
-        return vk_noise_perlin2 (x, y, ch);
-    return 0.5f * (vk_noise_perlin2 (x, y, ch) + 1.0f);  // uperlin
+        return vk_noise_perlin2 (x, y, 0, 0, ch);
+    return 0.5f * (vk_noise_perlin2 (x, y, 0, 0, ch) + 1.0f);  // uperlin
 }
 
 
