@@ -374,11 +374,14 @@ vk_noise_trilerp (VKDual v0, VKDual v1, VKDual v2, VKDual v3, VKDual v4,
 // HashVector slices out of the same 32-bit hash (sliceup, oslnoise.h:1096).
 // Channel 0 is handed the unmasked hash exactly as oslnoise.h:1911 does --
 // grad() only looks at the low 4 bits, so masking it to 0xFF would be a no-op.
+// `ch < 0` asks for HashScalar's whole hash (the scalar-result entry points);
+// 0..2 are the three byte slices, channel 0 being the unmasked hash because
+// grad() only reads its low bits.
 VK_NOISE_INLINE int
 vk_lattice_hash_ch (int x, int y, int z, int ch)
 {
     int h = vk_lattice_hash (x, y, z);
-    return ch == 0 ? h : (int)(((unsigned)h >> (8 * ch)) & 0xFFu);
+    return ch <= 0 ? h : (int)(((unsigned)h >> (8 * ch)) & 0xFFu);
 }
 
 // The 3D perlin kernel of NoiseImpl, i.e. oslnoise.h:1631-1646, for output
@@ -648,6 +651,675 @@ vk_noise_simplex2 (float x, float y, int seed)
         n2 = 0.0f;
 
     return 64.0f * (n0 + n1 + n2);
+}
+
+// ---------------------------------------------------------------------------
+// The rest of the lattice: 1D and 4D perlin, the 4-key hash, and the
+// integer-hash family (cell / hash / null)
+// ---------------------------------------------------------------------------
+//
+// The kernels above only cover the two-argument and point forms.  The other
+// rows of opnoise.cpp's NOISE_IMPL matrix need three more pieces of the
+// host's machinery:
+//
+//   * inthash over one key and over four keys (oslnoise.h:230-238, 262-274).
+//     Four or more keys mix with bjmix before the final bjfinal, which is why
+//     the 4D lattice is not a longer 3D lattice.
+//   * IntHashNoiseBase::inthashVec (oslnoise.h:414-458): the vector result of
+//     CellNoise/HashNoise does NOT slice one hash into bytes the way perlin's
+//     HashVector does (oslnoise.h:1096-1127) -- it appends the channel as an
+//     extra hash key, and for 3 and 4 keys uses specializations that reuse the
+//     shared bjmix across the three channels.
+//   * gradient tables for the 1D (oslnoise.h:927) and 4D (oslnoise.h:970) fields.
+
+// bjmix (OIIO hash.h:167), Bob Jenkins' lookup3 mix, in place.
+VK_NOISE_INLINE void
+vk_bjmix (unsigned &a, unsigned &b, unsigned &c)
+{
+    a -= c;  a ^= vk_rotl32 (c, 4);  c += b;
+    b -= a;  b ^= vk_rotl32 (a, 6);  a += c;
+    c -= b;  c ^= vk_rotl32 (b, 8);  b += a;
+    a -= c;  a ^= vk_rotl32 (c, 16); c += b;
+    b -= a;  b ^= vk_rotl32 (a, 19); a += c;
+    c -= b;  c ^= vk_rotl32 (b, 4);  b += a;
+}
+
+// inthash of one key (oslnoise.h:230-238): the seed rides in bjfinal's second
+// and third argument rather than in a key.
+VK_NOISE_INLINE unsigned
+vk_lattice_hash1 (int x)
+{
+    unsigned start = 0xdeadbeefu + (1u << 2) + 13u;
+    unsigned a     = start + (unsigned)x;
+    return vk_bjfinal (a, start, start);
+}
+
+// inthash of four keys (oslnoise.h:262-274): mix, then fold the fourth key
+// into `a` before the final.
+VK_NOISE_INLINE unsigned
+vk_lattice_hash4 (int x, int y, int z, int w)
+{
+    unsigned start = 0xdeadbeefu + (4u << 2) + 13u;
+    unsigned a     = start + (unsigned)x;
+    unsigned b     = start + (unsigned)y;
+    unsigned c     = start + (unsigned)z;
+    vk_bjmix (a, b, c);
+    a += (unsigned)w;
+    return vk_bjfinal (a, b, c);
+}
+
+// HashVector of a three-key lattice (oslnoise.h:419-437): one bjmix shared by
+// all three channels, then the channel folded into `a`.
+VK_NOISE_INLINE unsigned
+vk_intnoise_key3 (int x, int y, int z, int ch)
+{
+    unsigned start = 0xdeadbeefu + (4u << 2) + 13u;
+    unsigned a     = start + (unsigned)x;
+    unsigned b     = start + (unsigned)y;
+    unsigned c     = start + (unsigned)z;
+    vk_bjmix (a, b, c);
+    return vk_bjfinal (a + (unsigned)ch, b, c);
+}
+
+// HashVector of a four-key lattice (oslnoise.h:439-458): the channel folds
+// into `b`, the fourth key into `a`.
+VK_NOISE_INLINE unsigned
+vk_intnoise_key4 (int x, int y, int z, int w, int ch)
+{
+    unsigned start = 0xdeadbeefu + (5u << 2) + 13u;
+    unsigned a     = start + (unsigned)x;
+    unsigned b     = start + (unsigned)y;
+    unsigned c     = start + (unsigned)z;
+    vk_bjmix (a, b, c);
+    unsigned a2 = a + (unsigned)w;
+    return vk_bjfinal (a2, b + (unsigned)ch, c);
+}
+
+// Channel `ch` of HashVector's byte slice (sliceup, oslnoise.h:1096-1103),
+// for the perlin fields.  `ch < 0` is HashScalar, i.e. the whole hash.
+VK_NOISE_INLINE int
+vk_lattice_hash1_ch (int x, int ch)
+{
+    unsigned h = vk_lattice_hash1 (x);
+    return ch < 0 ? (int)h : (int)((h >> (unsigned)(8 * ch)) & 0xFFu);
+}
+
+VK_NOISE_INLINE int
+vk_lattice_hash4_ch (int x, int y, int z, int w, int ch)
+{
+    unsigned h = vk_lattice_hash4 (x, y, z, w);
+    return ch < 0 ? (int)h : (int)((h >> (unsigned)(8 * ch)) & 0xFFu);
+}
+
+// HashNoise::transformToUint (oslnoise.h:477-483): the float's bit pattern,
+// not its floor.  The int round trip below is exact in both directions --
+// int -> unsigned is defined modulo 2^32, and clang's unsigned -> int on this
+// target keeps the bits.
+VK_NOISE_INLINE int
+vk_float_bits (float x)
+{
+    return (int)__builtin_bit_cast (unsigned, x);
+}
+
+// CellNoise / HashNoise, one value out of one output channel.
+// `ch < 0` is the scalar form (`osl_cellnoise_ff` and friends); 0..2 are the
+// channels of the vector form, each with its own hash key.
+VK_NOISE_INLINE float
+vk_noise_cell1 (float x, int ch)
+{
+    int X      = vk_ifloor (x);
+    unsigned h = ch < 0 ? vk_lattice_hash1 (X) : vk_lattice_hash2 (X, ch);
+    return vk_bits_to_01 (h);
+}
+
+VK_NOISE_INLINE float
+vk_noise_hash1 (float x, int ch)
+{
+    int X      = vk_float_bits (x);
+    unsigned h = ch < 0 ? vk_lattice_hash1 (X) : vk_lattice_hash2 (X, ch);
+    return vk_bits_to_01 (h);
+}
+
+VK_NOISE_INLINE float
+vk_noise_cell3 (float x, float y, float z, int ch)
+{
+    int X      = vk_ifloor (x);
+    int Y      = vk_ifloor (y);
+    int Z      = vk_ifloor (z);
+    unsigned h = ch < 0 ? (unsigned)vk_lattice_hash (X, Y, Z)
+                        : vk_intnoise_key3 (X, Y, Z, ch);
+    return vk_bits_to_01 (h);
+}
+
+VK_NOISE_INLINE float
+vk_noise_hash3 (float x, float y, float z, int ch)
+{
+    int X      = vk_float_bits (x);
+    int Y      = vk_float_bits (y);
+    int Z      = vk_float_bits (z);
+    unsigned h = ch < 0 ? (unsigned)vk_lattice_hash (X, Y, Z)
+                        : vk_intnoise_key3 (X, Y, Z, ch);
+    return vk_bits_to_01 (h);
+}
+
+VK_NOISE_INLINE float
+vk_noise_cell4 (float x, float y, float z, float w, int ch)
+{
+    int X      = vk_ifloor (x);
+    int Y      = vk_ifloor (y);
+    int Z      = vk_ifloor (z);
+    int W      = vk_ifloor (w);
+    unsigned h = ch < 0 ? vk_lattice_hash4 (X, Y, Z, W)
+                        : vk_intnoise_key4 (X, Y, Z, W, ch);
+    return vk_bits_to_01 (h);
+}
+
+VK_NOISE_INLINE float
+vk_noise_hash4 (float x, float y, float z, float w, int ch)
+{
+    int X      = vk_float_bits (x);
+    int Y      = vk_float_bits (y);
+    int Z      = vk_float_bits (z);
+    int W      = vk_float_bits (w);
+    unsigned h = ch < 0 ? vk_lattice_hash4 (X, Y, Z, W)
+                        : vk_intnoise_key4 (X, Y, Z, W, ch);
+    return vk_bits_to_01 (h);
+}
+
+// grad(hash,x): oslnoise.h:927-932, eight slopes of magnitude 1..8.
+VK_NOISE_INLINE float
+vk_noise_grad1 (int hash, float x)
+{
+    int h    = hash & 15;
+    float g  = 1.0f + (float)(h & 7);
+    if (h & 8)
+        g = -g;
+    return g * x;
+}
+
+// grad(hash,x,y,z,w): oslnoise.h:970-977, four of the hypercube's edges.
+VK_NOISE_INLINE float
+vk_noise_grad4 (int hash, float x, float y, float z, float w)
+{
+    int h    = hash & 31;
+    float u  = (h < 24) ? x : y;
+    float v  = (h < 16) ? y : z;
+    float s  = (h < 8) ? z : w;
+    float uu = (h & 1) ? -u : u;
+    float vv = (h & 2) ? -v : v;
+    float ss = (h & 4) ? -s : s;
+    return uu + vv + ss;
+}
+
+// OIIO::trilerp on plain floats, same order as vk_noise_trilerp above.
+VK_NOISE_INLINE float
+vk_noise_trilerp1 (float v0, float v1, float v2, float v3, float v4, float v5,
+                   float v6, float v7, float s, float t, float r)
+{
+    float s1 = 1.0f - s;
+    float t1 = 1.0f - t;
+    float r1 = 1.0f - r;
+    float f0 = v0 * s1 + v1 * s;
+    float f1 = v2 * s1 + v3 * s;
+    float f2 = v4 * s1 + v5 * s;
+    float f3 = v6 * s1 + v7 * s;
+    float a  = t1 * f0 + t * f1;
+    float b  = t1 * f2 + t * f3;
+    return r1 * a + r * b;
+}
+
+// perlin (float&, HashScalar|HashVector, x): oslnoise.h:1327-1335 with
+// grad at 927-932 and scale1 = 0.2500 (oslnoise.h:1035).
+VK_NOISE_INLINE float
+vk_noise_perlin1 (float x, int ch)
+{
+    int X    = vk_ifloor (x);
+    float fx = x - (float)X;
+    float u  = vk_noise_fade1 (fx);
+
+    float g0 = vk_noise_grad1 (vk_lattice_hash1_ch (X, ch), fx);
+    float g1 = vk_noise_grad1 (vk_lattice_hash1_ch (X + 1, ch), fx - 1.0f);
+
+    // OIIO::lerp is v0*(1-x) + v1*x (fmath.h:404-409), not v0+x*(v1-v0).
+    return 0.25f * (g0 * (1.0f - u) + g1 * u);
+}
+
+// perlin (float&, hash, x, y, z, w): oslnoise.h:1504-1537 with grad at
+// 970-977 and scale4 = 0.8344 (oslnoise.h:1041).  Sixteen lattice corners,
+// trilinear in the first three axes, linear in the fourth.
+VK_NOISE_INLINE float
+vk_noise_perlin4 (float x, float y, float z, float w, int ch)
+{
+    int X     = vk_ifloor (x);
+    int Y     = vk_ifloor (y);
+    int Z     = vk_ifloor (z);
+    int W     = vk_ifloor (w);
+    float fx  = x - (float)X;
+    float fy  = y - (float)Y;
+    float fz  = z - (float)Z;
+    float fw  = w - (float)W;
+    float u   = vk_noise_fade1 (fx);
+    float v   = vk_noise_fade1 (fy);
+    float t   = vk_noise_fade1 (fz);
+    float s   = vk_noise_fade1 (fw);
+    float fx1 = fx - 1.0f;
+    float fy1 = fy - 1.0f;
+    float fz1 = fz - 1.0f;
+    float fw1 = fw - 1.0f;
+
+    float a = vk_noise_trilerp1 (
+        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y, Z, W, ch), fx, fy, fz, fw),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y, Z, W, ch), fx1, fy, fz, fw),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y + 1, Z, W, ch), fx, fy1, fz, fw),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y + 1, Z, W, ch), fx1, fy1, fz, fw),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y, Z + 1, W, ch), fx, fy, fz1, fw),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y, Z + 1, W, ch), fx1, fy, fz1, fw),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y + 1, Z + 1, W, ch), fx, fy1, fz1, fw),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y + 1, Z + 1, W, ch), fx1, fy1, fz1, fw),
+        u, v, t);
+
+    float b = vk_noise_trilerp1 (
+        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y, Z, W + 1, ch), fx, fy, fz, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y, Z, W + 1, ch), fx1, fy, fz, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y + 1, Z, W + 1, ch), fx, fy1, fz, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y + 1, Z, W + 1, ch), fx1, fy1, fz, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y, Z + 1, W + 1, ch), fx, fy, fz1, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y, Z + 1, W + 1, ch), fx1, fy, fz1, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X, Y + 1, Z + 1, W + 1, ch), fx, fy1, fz1, fw1),
+        vk_noise_grad4 (vk_lattice_hash4_ch (X + 1, Y + 1, Z + 1, W + 1, ch), fx1, fy1, fz1, fw1),
+        u, v, t);
+
+    return 0.8344f * (a * (1.0f - s) + b * s);
+}
+
+// grad1 of the simplex fields: scramble (i, seed) then the 1..8 magnitude ladder
+// (sfm_simplex.h:343-371).
+VK_NOISE_INLINE float
+vk_simplex_grad1 (int i, int seed)
+{
+    unsigned h = vk_bjfinal ((unsigned)i, (unsigned)seed, 0xdeadbeefu);
+    float g    = 1.0f + (float)(h & 7u);
+    if (h & 8u)
+        g = -g;
+    return g;
+}
+
+// 1D simplex, sfm_simplex.h:569-612 (scale 0.36, two corners, no clamping
+// because |x0| <= 1 always puts both radii inside the kernel).
+VK_NOISE_INLINE float
+vk_noise_simplex1 (float x, int seed)
+{
+    int i0 = vk_ifloor (x);
+    int i1 = i0 + 1;
+    float x0 = x - (float)i0;
+    float x1 = x0 - 1.0f;
+
+    float x20 = x0 * x0;
+    float t0  = 1.0f - x20;
+    float t20 = t0 * t0;
+    float t40 = t20 * t20;
+    float n0  = t40 * vk_simplex_grad1 (i0, seed) * x0;
+
+    float x21 = x1 * x1;
+    float t1  = 1.0f - x21;
+    float t21 = t1 * t1;
+    float t41 = t21 * t21;
+    float n1  = t41 * vk_simplex_grad1 (i1, seed) * x1;
+
+    return 0.36f * (n0 + n1);
+}
+
+// 3D simplex gradients: fast_simplex::grad3 (sfm_simplex.h:409-444) with
+// fast_grad3::lut_wide (sfm_simplex.h:131-139) folded into the masks clang
+// derives for it.  Sixteen directions, one component at a time.
+VK_NOISE_INLINE float
+vk_simplex_grad3_x (int idx)
+{
+    int bit = 1 << idx;
+    float g = 0.0f;
+    if (bit & 0x1311)  // indices 0, 4, 8, 9, 12
+        g = 1.0f;
+    if (bit & 0x2C44)  // indices 2, 6, 10, 11, 13
+        g = -1.0f;
+    return g;
+}
+
+VK_NOISE_INLINE float
+vk_simplex_grad3_y (int idx)
+{
+    int bit = 1 << idx;
+    float g = 0.0f;
+    if (bit & 0x4622)  // indices 1, 5, 9, 10, 14
+        g = 1.0f;
+    if (bit & 0x8988)  // indices 3, 7, 8, 11, 15
+        g = -1.0f;
+    return g;
+}
+
+VK_NOISE_INLINE float
+vk_simplex_grad3_z (int idx)
+{
+    int bit = 1 << idx;
+    float g = 0.0f;
+    if (bit & 0x300F)  // indices 0, 1, 2, 3, 12, 13
+        g = 1.0f;
+    if (bit & 0xC0F0)  // indices 4, 5, 6, 7, 14, 15
+        g = -1.0f;
+    return g;
+}
+
+// 3D simplex, sfm_simplex.h:741-901, value only.  The tetrahedron corner
+// choice is the bit logic the host uses (sfm_simplex.h:775-786); scale 68.
+VK_NOISE_INLINE float
+vk_noise_simplex3 (float x, float y, float z, int seed)
+{
+    const float F3 = 0.333333333f;  // 1/3
+    const float G3 = 0.166666667f;  // 1/6
+
+    float s  = (x + y + z) * F3;
+    float xs = x + s;
+    float ys = y + s;
+    float zs = z + s;
+
+    int i = vk_ifloor (xs);
+    int j = vk_ifloor (ys);
+    int k = vk_ifloor (zs);
+
+    float t  = (float)(i + j + k) * G3;
+    float X0 = (float)i - t;
+    float Y0 = (float)j - t;
+    float Z0 = (float)k - t;
+
+    float x0 = x - X0;
+    float y0 = y - Y0;
+    float z0 = z - Z0;
+
+    int bg0  = (x0 >= y0) ? 1 : 0;
+    int bg1  = (y0 >= z0) ? 1 : 0;
+    int bg2  = (x0 >= z0) ? 1 : 0;
+    int nbg0 = 1 - bg0;
+    int nbg1 = 1 - bg1;
+    int nbg2 = 1 - bg2;
+    int i1   = bg0 & (bg1 | bg2);
+    int j1   = nbg0 & bg1;
+    int k1   = nbg1 & ((bg0 & nbg2) | nbg0);
+    int i2   = bg0 | (bg1 & bg2);
+    int j2   = bg1 | nbg0;
+    int k2   = (bg0 & nbg1) | (nbg0 & (nbg1 | nbg2));
+
+    float x1 = x0 - (float)i1 + G3;
+    float y1 = y0 - (float)j1 + G3;
+    float z1 = z0 - (float)k1 + G3;
+    float x2 = x0 - (float)i2 + 2.0f * G3;
+    float y2 = y0 - (float)j2 + 2.0f * G3;
+    float z2 = z0 - (float)k2 + 2.0f * G3;
+    float x3 = x0 - 1.0f + 3.0f * G3;
+    float y3 = y0 - 1.0f + 3.0f * G3;
+    float z3 = z0 - 1.0f + 3.0f * G3;
+
+    // grad3 (i,j,k) is scramble(i, j, scramble(k, seed)); the inner scramble
+    // feeds the outer's third argument (sfm_simplex.h:355-359, 411-413).
+    unsigned inner0 = vk_bjfinal ((unsigned)k, (unsigned)seed, 0xdeadbeefu);
+    unsigned inner1 = vk_bjfinal ((unsigned)(k + k1), (unsigned)seed, 0xdeadbeefu);
+    unsigned inner2 = vk_bjfinal ((unsigned)(k + k2), (unsigned)seed, 0xdeadbeefu);
+    unsigned inner3 = vk_bjfinal ((unsigned)(k + 1), (unsigned)seed, 0xdeadbeefu);
+    int idx0 = (int)(vk_bjfinal ((unsigned)i, (unsigned)j, inner0 ^ 0xdeadbeefu) & 15u);
+    int idx1 = (int)(vk_bjfinal ((unsigned)(i + i1), (unsigned)(j + j1),
+                                 inner1 ^ 0xdeadbeefu) & 15u);
+    int idx2 = (int)(vk_bjfinal ((unsigned)(i + i2), (unsigned)(j + j2),
+                                 inner2 ^ 0xdeadbeefu) & 15u);
+    int idx3 = (int)(vk_bjfinal ((unsigned)(i + 1), (unsigned)(j + 1),
+                                 inner3 ^ 0xdeadbeefu) & 15u);
+
+    float t0 = 0.5f - x0 * x0 - y0 * y0 - z0 * z0;
+    float t20 = t0 * t0;
+    float t40 = t20 * t20;
+    float n0 = t40 * (vk_simplex_grad3_x (idx0) * x0
+                      + vk_simplex_grad3_y (idx0) * y0
+                      + vk_simplex_grad3_z (idx0) * z0);
+    if (t0 < 0.0f)
+        n0 = 0.0f;
+
+    float t1 = 0.5f - x1 * x1 - y1 * y1 - z1 * z1;
+    float t21 = t1 * t1;
+    float t41 = t21 * t21;
+    float n1 = t41 * (vk_simplex_grad3_x (idx1) * x1
+                      + vk_simplex_grad3_y (idx1) * y1
+                      + vk_simplex_grad3_z (idx1) * z1);
+    if (t1 < 0.0f)
+        n1 = 0.0f;
+
+    float t2 = 0.5f - x2 * x2 - y2 * y2 - z2 * z2;
+    float t22 = t2 * t2;
+    float t42 = t22 * t22;
+    float n2 = t42 * (vk_simplex_grad3_x (idx2) * x2
+                      + vk_simplex_grad3_y (idx2) * y2
+                      + vk_simplex_grad3_z (idx2) * z2);
+    if (t2 < 0.0f)
+        n2 = 0.0f;
+
+    float t3 = 0.5f - x3 * x3 - y3 * y3 - z3 * z3;
+    float t23 = t3 * t3;
+    float t43 = t23 * t23;
+    float n3 = t43 * (vk_simplex_grad3_x (idx3) * x3
+                      + vk_simplex_grad3_y (idx3) * y3
+                      + vk_simplex_grad3_z (idx3) * z3);
+    if (t3 < 0.0f)
+        n3 = 0.0f;
+
+    return 68.0f * (n0 + n1 + n2 + n3);
+}
+
+// HashNoise on two floats: HashNoise::operator()(Vec3&, float, float) is
+// CellNoise's hash path with the bits of the floats as keys (oslnoise.h:370-372,
+// 477-483), so only the key derivation differs from vk_noise_cell2.
+VK_NOISE_INLINE float
+vk_noise_hash2 (float x, float y, int ch)
+{
+    int X      = vk_float_bits (x);
+    int Y      = vk_float_bits (y);
+    unsigned h = ch < 0 ? (unsigned)vk_lattice_hash2 (X, Y)
+                        : (unsigned)vk_lattice_hash (X, Y, ch);
+    return vk_bits_to_01 (h);
+}
+
+// 4D simplex gradients: fast_simplex::grad4 (sfm_simplex.h:446-486) with
+// fast_grad4::lut_wide (sfm_simplex.h:185-193) folded into its masks -- the
+// tesseract's 32 edge directions.
+VK_NOISE_INLINE float
+vk_simplex_grad4_x (int idx)
+{
+    unsigned bit = 1u << (unsigned)idx;
+    float g      = 0.0f;
+    if (bit & 0x0F0F0F00u)
+        g = 1.0f;
+    if (bit & 0xF0F0F000u)
+        g = -1.0f;
+    return g;
+}
+
+VK_NOISE_INLINE float
+vk_simplex_grad4_y (int idx)
+{
+    unsigned bit = 1u << (unsigned)idx;
+    float g      = 0.0f;
+    if (bit & 0x3333000Fu)
+        g = 1.0f;
+    if (bit & 0xCCCC00F0u)
+        g = -1.0f;
+    return g;
+}
+
+VK_NOISE_INLINE float
+vk_simplex_grad4_z (int idx)
+{
+    unsigned bit = 1u << (unsigned)idx;
+    float g      = 0.0f;
+    if (bit & 0x55003333u)
+        g = 1.0f;
+    if (bit & 0xAA00CCCCu)
+        g = -1.0f;
+    return g;
+}
+
+VK_NOISE_INLINE float
+vk_simplex_grad4_w (int idx)
+{
+    unsigned bit = 1u << (unsigned)idx;
+    float g      = 0.0f;
+    if (bit & 0x00555555u)
+        g = 1.0f;
+    if (bit & 0x00AAAAAAu)
+        g = -1.0f;
+    return g;
+}
+
+// 4D simplex, sfm_simplex.h:968-1145, value only.  The fifth corner carries
+// all-ones offsets, so only three corners are ranked.  Ranking by counting
+// "how many coordinates is this bigger than" is equivalent to the host's
+// 64-bit LUT masks (sfm_simplex.h:1054-1070): both pick the same three
+// permutations, and the offsets themselves are integers, so the float results
+// are identical.
+VK_NOISE_INLINE float
+vk_noise_simplex4 (float x, float y, float z, float w, int seed)
+{
+    const float F4 = 0.309016994f;  // (sqrt(5)-1)/4
+    const float G4 = 0.138196601f;  // (5-sqrt(5))/20
+
+    float s  = (x + y + z + w) * F4;
+    float xs = x + s;
+    float ys = y + s;
+    float zs = z + s;
+    float ws = w + s;
+
+    int i = vk_ifloor (xs);
+    int j = vk_ifloor (ys);
+    int k = vk_ifloor (zs);
+    int l = vk_ifloor (ws);
+
+    float t  = (float)(i + j + k + l) * G4;
+    float X0 = (float)i - t;
+    float Y0 = (float)j - t;
+    float Z0 = (float)k - t;
+    float W0 = (float)l - t;
+
+    float x0 = x - X0;
+    float y0 = y - Y0;
+    float z0 = z - Z0;
+    float w0 = w - W0;
+
+    int rankx = 0;
+    int ranky = 0;
+    int rankz = 0;
+    int rankw = 0;
+    if (x0 > y0)
+        ++rankx;
+    else
+        ++ranky;
+    if (x0 > z0)
+        ++rankx;
+    else
+        ++rankz;
+    if (x0 > w0)
+        ++rankx;
+    else
+        ++rankw;
+    if (y0 > z0)
+        ++ranky;
+    else
+        ++rankz;
+    if (y0 > w0)
+        ++ranky;
+    else
+        ++rankw;
+    if (z0 > w0)
+        ++rankz;
+    else
+        ++rankw;
+
+    int i1 = (rankx >= 3) ? 1 : 0;
+    int j1 = (ranky >= 3) ? 1 : 0;
+    int k1 = (rankz >= 3) ? 1 : 0;
+    int l1 = (rankw >= 3) ? 1 : 0;
+    int i2 = (rankx >= 2) ? 1 : 0;
+    int j2 = (ranky >= 2) ? 1 : 0;
+    int k2 = (rankz >= 2) ? 1 : 0;
+    int l2 = (rankw >= 2) ? 1 : 0;
+    int i3 = (rankx >= 1) ? 1 : 0;
+    int j3 = (ranky >= 1) ? 1 : 0;
+    int k3 = (rankz >= 1) ? 1 : 0;
+    int l3 = (rankw >= 1) ? 1 : 0;
+
+    float x1 = x0 - (float)i1 + G4;
+    float y1 = y0 - (float)j1 + G4;
+    float z1 = z0 - (float)k1 + G4;
+    float w1 = w0 - (float)l1 + G4;
+    float x2 = x0 - (float)i2 + 2.0f * G4;
+    float y2 = y0 - (float)j2 + 2.0f * G4;
+    float z2 = z0 - (float)k2 + 2.0f * G4;
+    float w2 = w0 - (float)l2 + 2.0f * G4;
+    float x3 = x0 - (float)i3 + 3.0f * G4;
+    float y3 = y0 - (float)j3 + 3.0f * G4;
+    float z3 = z0 - (float)k3 + 3.0f * G4;
+    float w3 = w0 - (float)l3 + 3.0f * G4;
+    float x4 = x0 - 1.0f + 4.0f * G4;
+    float y4 = y0 - 1.0f + 4.0f * G4;
+    float z4 = z0 - 1.0f + 4.0f * G4;
+    float w4 = w0 - 1.0f + 4.0f * G4;
+
+    // grad4 (i,j,k,l) is scramble(i, j, scramble(k, l, seed)) (sfm_simplex.h:447-450).
+    unsigned inner0 = vk_bjfinal ((unsigned)k, (unsigned)l, (unsigned)seed ^ 0xdeadbeefu);
+    unsigned inner1 = vk_bjfinal ((unsigned)(k + k1), (unsigned)(l + l1), (unsigned)seed ^ 0xdeadbeefu);
+    unsigned inner2 = vk_bjfinal ((unsigned)(k + k2), (unsigned)(l + l2), (unsigned)seed ^ 0xdeadbeefu);
+    unsigned inner3 = vk_bjfinal ((unsigned)(k + k3), (unsigned)(l + l3), (unsigned)seed ^ 0xdeadbeefu);
+    unsigned inner4 = vk_bjfinal ((unsigned)(k + 1), (unsigned)(l + 1), (unsigned)seed ^ 0xdeadbeefu);
+    int idx0 = (int)(vk_bjfinal ((unsigned)i, (unsigned)j, inner0 ^ 0xdeadbeefu) & 31u);
+    int idx1 = (int)(vk_bjfinal ((unsigned)(i + i1), (unsigned)(j + j1), inner1 ^ 0xdeadbeefu) & 31u);
+    int idx2 = (int)(vk_bjfinal ((unsigned)(i + i2), (unsigned)(j + j2), inner2 ^ 0xdeadbeefu) & 31u);
+    int idx3 = (int)(vk_bjfinal ((unsigned)(i + i3), (unsigned)(j + j3), inner3 ^ 0xdeadbeefu) & 31u);
+    int idx4 = (int)(vk_bjfinal ((unsigned)(i + 1), (unsigned)(j + 1), inner4 ^ 0xdeadbeefu) & 31u);
+
+    float t0 = 0.5f - x0 * x0 - y0 * y0 - z0 * z0 - w0 * w0;
+    float t20 = t0 * t0;
+    float t40 = t20 * t20;
+    float n0 = t40 * (vk_simplex_grad4_x (idx0) * x0 + vk_simplex_grad4_y (idx0) * y0
+                      + vk_simplex_grad4_z (idx0) * z0 + vk_simplex_grad4_w (idx0) * w0);
+    if (t0 < 0.0f)
+        n0 = 0.0f;
+
+    float t1 = 0.5f - x1 * x1 - y1 * y1 - z1 * z1 - w1 * w1;
+    float t21 = t1 * t1;
+    float t41 = t21 * t21;
+    float n1 = t41 * (vk_simplex_grad4_x (idx1) * x1 + vk_simplex_grad4_y (idx1) * y1
+                      + vk_simplex_grad4_z (idx1) * z1 + vk_simplex_grad4_w (idx1) * w1);
+    if (t1 < 0.0f)
+        n1 = 0.0f;
+
+    float t2 = 0.5f - x2 * x2 - y2 * y2 - z2 * z2 - w2 * w2;
+    float t22 = t2 * t2;
+    float t42 = t22 * t22;
+    float n2 = t42 * (vk_simplex_grad4_x (idx2) * x2 + vk_simplex_grad4_y (idx2) * y2
+                      + vk_simplex_grad4_z (idx2) * z2 + vk_simplex_grad4_w (idx2) * w2);
+    if (t2 < 0.0f)
+        n2 = 0.0f;
+
+    float t3 = 0.5f - x3 * x3 - y3 * y3 - z3 * z3 - w3 * w3;
+    float t23 = t3 * t3;
+    float t43 = t23 * t23;
+    float n3 = t43 * (vk_simplex_grad4_x (idx3) * x3 + vk_simplex_grad4_y (idx3) * y3
+                      + vk_simplex_grad4_z (idx3) * z3 + vk_simplex_grad4_w (idx3) * w3);
+    if (t3 < 0.0f)
+        n3 = 0.0f;
+
+    float t4 = 0.5f - x4 * x4 - y4 * y4 - z4 * z4 - w4 * w4;
+    float t24 = t4 * t4;
+    float t44 = t24 * t24;
+    float n4 = t44 * (vk_simplex_grad4_x (idx4) * x4 + vk_simplex_grad4_y (idx4) * y4
+                      + vk_simplex_grad4_z (idx4) * z4 + vk_simplex_grad4_w (idx4) * w4);
+    if (t4 < 0.0f)
+        n4 = 0.0f;
+
+    return 54.0f * (n0 + n1 + n2 + n3 + n4);
 }
 
 }  // namespace
@@ -1640,6 +2312,479 @@ osl_usimplexnoise_vff (GlobalPtr r_, float x, float y)
     GlobalFloatPtr r = (GlobalFloatPtr)r_;
     for (int c = 0; c < 3; ++c)
         r[c] = 0.5f * (vk_noise_simplex2 (x, y, c) + 1.0f);
+}
+
+// ---------------------------------------------------------------------------
+// The remainder of the non-periodic NOISE_IMPL matrix
+// ---------------------------------------------------------------------------
+//
+// opnoise.cpp's NOISE_IMPL emits eight entry points per noise type:
+//
+//   _ff   float <- float             scalar, 1D
+//   _fff  float <- float, float      scalar, 2D
+//   _fv   float <- point             scalar, 3D
+//   _fvf  float <- point, float      scalar, 4D
+//   _vf   color <- float             vector, 1D
+//   _vff  color <- float, float      vector, 2D
+//   _vv   color <- point             vector, 3D
+//   _vvf  color <- point, float      vector, 4D
+//
+// The device carried the `_vff` row plus the 3D perlin forms only, which is
+// why a shader that asked for `color c = noise("cell", P)` stopped at link
+// time with `1 unresolved device function(s)`.  Everything below closes the
+// rest of that matrix for the non-periodic types; the periodic family
+// (`pnoise`/`psnoise`/`pcellnoise`/`phashnoise`) still has only the host's
+// implementation.
+
+// ---- perlin: "noise"/"uperlin" (unsigned) and "snoise"/"perlin" (signed) ---
+
+/// `noise("uperlin", s)`: unsigned 1D perlin, [0,1].
+float
+osl_noise_ff (float x)
+{
+    return 0.5f * (vk_noise_perlin1 (x, -1) + 1.0f);
+}
+
+/// `snoise("perlin", s)`: signed 1D perlin, [-1,1].
+float
+osl_snoise_ff (float x)
+{
+    return vk_noise_perlin1 (x, -1);
+}
+
+/// `noise("uperlin", s, t)`.
+float
+osl_noise_fff (float x, float y)
+{
+    return 0.5f * (vk_noise_perlin2 (x, y, -1) + 1.0f);
+}
+
+/// `snoise("perlin", s, t)`.
+float
+osl_snoise_fff (float x, float y)
+{
+    return vk_noise_perlin2 (x, y, -1);
+}
+
+/// `noise("uperlin", P, t)`: 4D unsigned perlin.
+float
+osl_noise_fvf (GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    return 0.5f * (vk_noise_perlin4 (x[0], x[1], x[2], w, -1) + 1.0f);
+}
+
+/// `snoise("perlin", P, t)`.
+float
+osl_snoise_fvf (GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    return vk_noise_perlin4 (x[0], x[1], x[2], w, -1);
+}
+
+/// `noise("uperlin", s)` with a color result.
+void
+osl_noise_vf (GlobalPtr r_, float x)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f * (vk_noise_perlin1 (x, c) + 1.0f);
+}
+
+/// `snoise("perlin", s)` with a color result.
+void
+osl_snoise_vf (GlobalPtr r_, float x)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_perlin1 (x, c);
+}
+
+/// `noise("uperlin", P, t)` with a color result: 4D perlin.
+void
+osl_noise_vvf (GlobalPtr r_, GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f * (vk_noise_perlin4 (x[0], x[1], x[2], w, c) + 1.0f);
+}
+
+/// `snoise("perlin", P, t)` with a color result.
+void
+osl_snoise_vvf (GlobalPtr r_, GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_perlin4 (x[0], x[1], x[2], w, c);
+}
+
+// ---- CellNoise (oslnoise.h:462-469): floor, hash, [0,1] -------------------
+
+/// `noise("cell", s)`.
+float
+osl_cellnoise_ff (float x)
+{
+    return vk_noise_cell1 (x, -1);
+}
+
+/// `noise("cell", s, t)`.
+float
+osl_cellnoise_fff (float x, float y)
+{
+    return vk_noise_cell2 (x, y, -1);
+}
+
+/// `noise("cell", P)`.
+float
+osl_cellnoise_fv (GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    return vk_noise_cell3 (x[0], x[1], x[2], -1);
+}
+
+/// `noise("cell", P, t)`.
+float
+osl_cellnoise_fvf (GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    return vk_noise_cell4 (x[0], x[1], x[2], w, -1);
+}
+
+/// `noise("cell", s)` with a color result.
+void
+osl_cellnoise_vf (GlobalPtr r_, float x)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_cell1 (x, c);
+}
+
+/// `noise("cell", P)` with a color result.
+void
+osl_cellnoise_vv (GlobalPtr r_, GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_cell3 (x[0], x[1], x[2], c);
+}
+
+/// `noise("cell", P, t)` with a color result.
+void
+osl_cellnoise_vvf (GlobalPtr r_, GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_cell4 (x[0], x[1], x[2], w, c);
+}
+
+// ---- HashNoise (oslnoise.h:472-479): raw float bits, hash, [0,1] ----------
+
+/// `noise("hash", s)`.
+float
+osl_hashnoise_ff (float x)
+{
+    return vk_noise_hash1 (x, -1);
+}
+
+/// `noise("hash", s, t)`.
+float
+osl_hashnoise_fff (float x, float y)
+{
+    return vk_noise_hash2 (x, y, -1);
+}
+
+/// `noise("hash", P)`.
+float
+osl_hashnoise_fv (GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    return vk_noise_hash3 (x[0], x[1], x[2], -1);
+}
+
+/// `noise("hash", P, t)`.
+float
+osl_hashnoise_fvf (GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    return vk_noise_hash4 (x[0], x[1], x[2], w, -1);
+}
+
+/// `noise("hash", s)` with a color result.
+void
+osl_hashnoise_vf (GlobalPtr r_, float x)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_hash1 (x, c);
+}
+
+/// `noise("hash", s, t)` with a color result.
+void
+osl_hashnoise_vff (GlobalPtr r_, float x, float y)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_hash2 (x, y, c);
+}
+
+/// `noise("hash", P)` with a color result.
+void
+osl_hashnoise_vv (GlobalPtr r_, GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_hash3 (x[0], x[1], x[2], c);
+}
+
+/// `noise("hash", P, t)` with a color result.
+void
+osl_hashnoise_vvf (GlobalPtr r_, GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_hash4 (x[0], x[1], x[2], w, c);
+}
+
+// ---- SimplexNoise (oslnoise.h:2765-2806) and USimplexNoise ----------------
+
+/// `noise("simplex", s)`: signed 1D simplex.
+float
+osl_simplexnoise_ff (float x)
+{
+    return vk_noise_simplex1 (x, 0);
+}
+
+/// `noise("usimplex", s)`: unsigned 1D simplex.
+float
+osl_usimplexnoise_ff (float x)
+{
+    return 0.5f * (vk_noise_simplex1 (x, 0) + 1.0f);
+}
+
+/// `noise("simplex", s, t)`.
+float
+osl_simplexnoise_fff (float x, float y)
+{
+    return vk_noise_simplex2 (x, y, 0);
+}
+
+/// `noise("usimplex", s, t)`.
+float
+osl_usimplexnoise_fff (float x, float y)
+{
+    return 0.5f * (vk_noise_simplex2 (x, y, 0) + 1.0f);
+}
+
+/// `noise("simplex", P)`.
+float
+osl_simplexnoise_fv (GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    return vk_noise_simplex3 (x[0], x[1], x[2], 0);
+}
+
+/// `noise("usimplex", P)`.
+float
+osl_usimplexnoise_fv (GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    return 0.5f * (vk_noise_simplex3 (x[0], x[1], x[2], 0) + 1.0f);
+}
+
+/// `noise("simplex", P, t)`: 4D simplex.
+float
+osl_simplexnoise_fvf (GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    return vk_noise_simplex4 (x[0], x[1], x[2], w, 0);
+}
+
+/// `noise("usimplex", P, t)`: 4D simplex, [0,1].
+float
+osl_usimplexnoise_fvf (GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    return 0.5f * (vk_noise_simplex4 (x[0], x[1], x[2], w, 0) + 1.0f);
+}
+
+/// `noise("simplex", s)` with a color result.
+void
+osl_simplexnoise_vf (GlobalPtr r_, float x)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_simplex1 (x, c);
+}
+
+/// `noise("usimplex", s)` with a color result.
+void
+osl_usimplexnoise_vf (GlobalPtr r_, float x)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f * (vk_noise_simplex1 (x, c) + 1.0f);
+}
+
+/// `noise("simplex", P)` with a color result.
+void
+osl_simplexnoise_vv (GlobalPtr r_, GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_simplex3 (x[0], x[1], x[2], c);
+}
+
+/// `noise("usimplex", P)` with a color result.
+void
+osl_usimplexnoise_vv (GlobalPtr r_, GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f * (vk_noise_simplex3 (x[0], x[1], x[2], c) + 1.0f);
+}
+
+/// `noise("simplex", P, t)` with a color result: 4D simplex.
+void
+osl_simplexnoise_vvf (GlobalPtr r_, GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_simplex4 (x[0], x[1], x[2], w, c);
+}
+
+/// `noise("usimplex", P, t)` with a color result.
+void
+osl_usimplexnoise_vvf (GlobalPtr r_, GlobalPtr x_, float w)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f * (vk_noise_simplex4 (x[0], x[1], x[2], w, c) + 1.0f);
+}
+
+// ---- NullNoise / UNullNoise (opnoise.cpp:645-693): constants --------------
+
+/// `noise("null", ...)`: identically zero, scalar or vector, all dimensions.
+float
+osl_nullnoise_ff (float /*x*/)
+{
+    return 0.0f;
+}
+
+float
+osl_nullnoise_fff (float /*x*/, float /*y*/)
+{
+    return 0.0f;
+}
+
+float
+osl_nullnoise_fv (GlobalPtr /*x_*/)
+{
+    return 0.0f;
+}
+
+float
+osl_nullnoise_fvf (GlobalPtr /*x_*/, float /*w*/)
+{
+    return 0.0f;
+}
+
+void
+osl_nullnoise_vf (GlobalPtr r_, float /*x*/)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.0f;
+}
+
+void
+osl_nullnoise_vff (GlobalPtr r_, float /*x*/, float /*y*/)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.0f;
+}
+
+void
+osl_nullnoise_vv (GlobalPtr r_, GlobalPtr /*x_*/)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.0f;
+}
+
+void
+osl_nullnoise_vvf (GlobalPtr r_, GlobalPtr /*x_*/, float /*w*/)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.0f;
+}
+
+/// `noise("unull", ...)`: identically one half, scalar or vector.
+float
+osl_unullnoise_ff (float /*x*/)
+{
+    return 0.5f;
+}
+
+float
+osl_unullnoise_fff (float /*x*/, float /*y*/)
+{
+    return 0.5f;
+}
+
+float
+osl_unullnoise_fv (GlobalPtr /*x_*/)
+{
+    return 0.5f;
+}
+
+float
+osl_unullnoise_fvf (GlobalPtr /*x_*/, float /*w*/)
+{
+    return 0.5f;
+}
+
+void
+osl_unullnoise_vf (GlobalPtr r_, float /*x*/)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f;
+}
+
+void
+osl_unullnoise_vff (GlobalPtr r_, float /*x*/, float /*y*/)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f;
+}
+
+void
+osl_unullnoise_vv (GlobalPtr r_, GlobalPtr /*x_*/)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f;
+}
+
+void
+osl_unullnoise_vvf (GlobalPtr r_, GlobalPtr /*x_*/, float /*w*/)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f;
 }
 
 // ---------------------------------------------------------------------------
