@@ -370,9 +370,23 @@ vk_noise_trilerp (VKDual v0, VKDual v1, VKDual v2, VKDual v3, VKDual v4,
     return vk_dual_add (vk_dual_mul (r1, a), vk_dual_mul (r, b));
 }
 
-// The 3D perlin kernel of NoiseImpl, i.e. oslnoise.h:1631-1646.
+// HashScalar::operator()(int,int,int) reduced to one of the three 8-bit keys
+// HashVector slices out of the same 32-bit hash (sliceup, oslnoise.h:1096).
+// Channel 0 is handed the unmasked hash exactly as oslnoise.h:1911 does --
+// grad() only looks at the low 4 bits, so masking it to 0xFF would be a no-op.
+VK_NOISE_INLINE int
+vk_lattice_hash_ch (int x, int y, int z, int ch)
+{
+    int h = vk_lattice_hash (x, y, z);
+    return ch == 0 ? h : (int)(((unsigned)h >> (8 * ch)) & 0xFFu);
+}
+
+// The 3D perlin kernel of NoiseImpl, i.e. oslnoise.h:1631-1646, for output
+// channel `ch`.  ch == 0 is the scalar field (`osl_noise_fv`); ch 1 and 2 are
+// the other two channels of the vector-valued field (oslnoise.h:1911-1941),
+// which grade the same lattice corners with their own 8-bit hash keys.
 VK_NOISE_INLINE VKDual
-vk_noise_perlin3 (VKDual x, VKDual y, VKDual z)
+vk_noise_perlin3_ch (VKDual x, VKDual y, VKDual z, int ch)
 {
     int X          = vk_ifloor (x.val);
     int Y          = vk_ifloor (y.val);
@@ -387,23 +401,33 @@ vk_noise_perlin3 (VKDual x, VKDual y, VKDual z)
     VKDual v       = vk_noise_fade (fy);
     VKDual w       = vk_noise_fade (fz);
 
-    VKDual v000 = vk_noise_grad (vk_lattice_hash (X, Y, Z), fx, fy, fz);
-    VKDual v100 = vk_noise_grad (vk_lattice_hash (X + 1, Y, Z), fx1, fy, fz);
-    VKDual v010 = vk_noise_grad (vk_lattice_hash (X, Y + 1, Z), fx, fy1, fz);
-    VKDual v110 = vk_noise_grad (vk_lattice_hash (X + 1, Y + 1, Z), fx1, fy1,
+    VKDual v000 = vk_noise_grad (vk_lattice_hash_ch (X, Y, Z, ch), fx, fy, fz);
+    VKDual v100 = vk_noise_grad (vk_lattice_hash_ch (X + 1, Y, Z, ch), fx1, fy,
                                  fz);
-    VKDual v001 = vk_noise_grad (vk_lattice_hash (X, Y, Z + 1), fx, fy, fz1);
-    VKDual v101 = vk_noise_grad (vk_lattice_hash (X + 1, Y, Z + 1), fx1, fy,
+    VKDual v010 = vk_noise_grad (vk_lattice_hash_ch (X, Y + 1, Z, ch), fx, fy1,
+                                 fz);
+    VKDual v110 = vk_noise_grad (vk_lattice_hash_ch (X + 1, Y + 1, Z, ch), fx1,
+                                 fy1, fz);
+    VKDual v001 = vk_noise_grad (vk_lattice_hash_ch (X, Y, Z + 1, ch), fx, fy,
                                  fz1);
-    VKDual v011 = vk_noise_grad (vk_lattice_hash (X, Y + 1, Z + 1), fx, fy1,
-                                 fz1);
-    VKDual v111 = vk_noise_grad (vk_lattice_hash (X + 1, Y + 1, Z + 1), fx1,
+    VKDual v101 = vk_noise_grad (vk_lattice_hash_ch (X + 1, Y, Z + 1, ch), fx1,
+                                 fy, fz1);
+    VKDual v011 = vk_noise_grad (vk_lattice_hash_ch (X, Y + 1, Z + 1, ch), fx,
                                  fy1, fz1);
+    VKDual v111 = vk_noise_grad (vk_lattice_hash_ch (X + 1, Y + 1, Z + 1, ch),
+                                 fx1, fy1, fz1);
 
     return vk_dual_mulf (
         vk_noise_trilerp (v000, v100, v010, v110, v001, v101, v011, v111, u,
                           v, w),
         0.9820f);
+}
+
+// The scalar (one-channel) 3D perlin field, i.e. channel 0.
+VK_NOISE_INLINE VKDual
+vk_noise_perlin3 (VKDual x, VKDual y, VKDual z)
+{
+    return vk_noise_perlin3_ch (x, y, z, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1501,6 +1525,60 @@ osl_noise_fv (GlobalPtr x_)
                                  vk_dual (x[1], 0.0f, 0.0f),
                                  vk_dual (x[2], 0.0f, 0.0f));
     return 0.5f * (p.val + 1.0f);
+}
+
+
+/// `snoise()` value form, vec3 argument (`osl_snoise_fv` in opnoise.cpp):
+/// the signed perlin field itself, [-1,1].
+float
+osl_snoise_fv (GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    VKDual p = vk_noise_perlin3 (vk_dual (x[0], 0.0f, 0.0f),
+                                 vk_dual (x[1], 0.0f, 0.0f),
+                                 vk_dual (x[2], 0.0f, 0.0f));
+    return p.val;
+}
+
+
+// ---------------------------------------------------------------------------
+// The Vec3-result 3D noise entry points (`osl_<type>noise_vv`)
+// ---------------------------------------------------------------------------
+//
+// `color c = noise("perlin", P)` -- a Vec3 result computed from a Vec3 point --
+// is emitted as `osl_snoise_vv` (typecode "xvv": out-pointer, point).  It is
+// the vector-valued Perlin field of oslnoise.h:1868-1943, which is the same 3D
+// lattice as `noise(P)` but with a different hash key per output channel
+// (HashVector/sliceup, oslnoise.h:1096-1121); vk_noise_perlin3_ch already
+// serves that, so this is only the packing.
+
+/// `snoise(P)` (`noise("perlin", P)` with a Vec3 result).
+void
+osl_snoise_vv (GlobalPtr r_, GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    VKDual px = vk_dual (x[0], 0.0f, 0.0f);
+    VKDual py = vk_dual (x[1], 0.0f, 0.0f);
+    VKDual pz = vk_dual (x[2], 0.0f, 0.0f);
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_perlin3_ch (px, py, pz, c).val;
+}
+
+
+/// `noise(P)` (`noise("uperlin", P)` / `noise("noise", P)` with a Vec3
+/// result): the same field, remapped to [0,1] per channel
+/// (NoiseImpl::operator()(Vec3&, const Vec3&), oslnoise.h:2330-2335).
+void
+osl_noise_vv (GlobalPtr r_, GlobalPtr x_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+    VKDual px = vk_dual (x[0], 0.0f, 0.0f);
+    VKDual py = vk_dual (x[1], 0.0f, 0.0f);
+    VKDual pz = vk_dual (x[2], 0.0f, 0.0f);
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f * (vk_noise_perlin3_ch (px, py, pz, c).val + 1.0f);
 }
 
 
