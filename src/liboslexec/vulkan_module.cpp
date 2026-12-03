@@ -27,6 +27,7 @@
 #include "vulkan_legalize.h"
 #include "vulkan_types.h"
 
+#include <chrono>
 #include <cstddef>
 #include <set>
 #include <string>
@@ -933,6 +934,19 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
         }
         std::unique_ptr<llvm::Module> render = std::move(*mod_or_err);
 
+        // Phase timer for the legalize path, on the same switch as the rest of
+        // the trace.  It is what told "slow compile" apart from "hung pass" on
+        // the periodic-noise entries, so it stays.
+        auto phase_clock = std::chrono::steady_clock::now();
+        auto stamp       = [&](const char* what) {
+            if (!getenv("OSL_VULKAN_LEGALIZE_TRACE"))
+                return;
+            auto now = std::chrono::steady_clock::now();
+            fprintf(stderr, "[vulkan] phase %s: %.2f s\n", what,
+                    std::chrono::duration<double>(now - phase_clock).count());
+            phase_clock = now;
+        };
+
         // The render module is compiled by this build's clang, so it carries the
         // same old-style alias scopes as the group modules below.
         strip_alias_metadata (*render);
@@ -1347,6 +1361,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                         render->size());
             }
         }
+        stamp("prune");
 
         // Everything else has to be inlined: clspv can only attribute a pointer
         // to the storage buffer when the chain from the kernel argument is still
@@ -1376,43 +1391,60 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
         // not grow any further than clspv's own AlwaysInliner would take it.
         {
             const llvm::DataLayout& DL = render->getDataLayout();
-            bool changed               = false;
-            int ninline                = 0;
-            int nfold                  = 0;
+            bool changed = false;
+            int ninline  = 0;
+            int nfold    = 0;
 
-            for (auto& F : *render) {
-                for (auto& BB : F) {
-                    for (auto it = BB.begin(); it != BB.end();) {
-                        auto* cb = llvm::dyn_cast<llvm::CallBase>(&*it);
-                        ++it;  // InlineFunction can destroy the instruction
-                        if (!cb)
-                            continue;
-                        bool takes_constant = false;
-                        for (auto& a : cb->args()) {
-                            if (pointed_constant(a.get())) {
-                                takes_constant = true;
-                                break;
+            // Collect the call sites first, then inline them in a second
+            // pass.  Inlining a callee that contains control flow splits the
+            // caller's block at the call site, so walking `BB` across an
+            // inlining step compares an iterator from one block against the
+            // end() of another -- that is the hang the periodic-perlin
+            // entries hit (the first constant-pointer callees with branches),
+            // not a slow compile.  Each round inlines what the previous round
+            // exposed, so a callee that itself calls out is also covered.
+            for (int round = 0; round < 4; ++round) {
+                std::vector<llvm::CallBase*> sites;
+                for (auto& F : *render) {
+                    for (auto& BB : F) {
+                        for (auto& I : BB) {
+                            auto* cb = llvm::dyn_cast<llvm::CallBase>(&I);
+                            if (!cb)
+                                continue;
+                            bool takes_constant = false;
+                            for (auto& a : cb->args()) {
+                                if (pointed_constant(a.get())) {
+                                    takes_constant = true;
+                                    break;
+                                }
                             }
+                            if (!takes_constant)
+                                continue;
+                            llvm::Function* callee = cb->getCalledFunction();
+                            if (!callee || callee->isDeclaration())
+                                continue;
+                            if (callee->getCallingConv()
+                                == llvm::CallingConv::SPIR_KERNEL)
+                                continue;
+                            sites.push_back(cb);
                         }
-                        if (!takes_constant)
-                            continue;
-                        llvm::Function* callee = cb->getCalledFunction();
-                        if (!callee || callee->isDeclaration())
-                            continue;
-                        if (callee->getCallingConv()
-                            == llvm::CallingConv::SPIR_KERNEL)
-                            continue;
-                        llvm::InlineFunctionInfo ifi;
-                        auto result = llvm::InlineFunction(*cb, ifi);
-                        if (result.isSuccess()) {
-                            ++ninline;
-                            changed = true;
-                        } else if (getenv("OSL_VULKAN_LEGALIZE_TRACE")) {
-                            fprintf(stderr,
-                                    "[const-arg] inline of %s failed: %s\n",
-                                    callee->getName().str().c_str(),
-                                    result.getFailureReason());
-                        }
+                    }
+                }
+                if (sites.empty())
+                    break;
+                for (llvm::CallBase* cb : sites) {
+                    llvm::Function* callee = cb->getCalledFunction();
+                    if (!callee || callee->isDeclaration() || !cb->getParent())
+                        continue;
+                    llvm::InlineFunctionInfo ifi;
+                    auto result = llvm::InlineFunction(*cb, ifi);
+                    if (result.isSuccess()) {
+                        ++ninline;
+                        changed = true;
+                    } else if (getenv("OSL_VULKAN_LEGALIZE_TRACE")) {
+                        fprintf(stderr, "[const-arg] inline of %s failed: %s\n",
+                                callee->getName().str().c_str(),
+                                result.getFailureReason());
                     }
                 }
             }
@@ -1442,6 +1474,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                         nfold);
             (void)changed;
         }
+        stamp("alwaysinline+constarg");
 
         // The last step the per-group path runs before clspv, and the batch
         // path was missing: rewrite every address-space-0 pointer to generic
@@ -1617,6 +1650,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
         // folding the null tests (see fold_null_pointer_tests) removes the
         // comparisons.  The Intel driver refuses the whole module at pipeline
         // creation when that capability is present.
+        stamp("align+instcombine");
         {
             const int nfixed  = restore_array_geps(*render);
             const int nmerged = merge_selected_allocas(*render);
@@ -1640,6 +1674,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
         // non-termination on the debug info; that was wrong, the non-termination
         // was in SimplifyPointerBitcastPass and is fixed.)
         llvm::StripDebugInfo(*render);
+        stamp("pointer-legalize");
 
         llvm::raw_string_ostream os(out_ir);
         render->print(os, nullptr);
