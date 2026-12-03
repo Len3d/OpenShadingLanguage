@@ -2406,6 +2406,14 @@ ShadingSystemImpl::getattribute(ShaderGroup* group, string_view name,
         *(void**)val = group->m_interactive_arena.get();
         return true;
     }
+    // How many bytes that block holds.  A renderer that has to copy the block
+    // somewhere else -- the Vulkan flavor parks one per material in the frame
+    // buffer, since SPIR-V cannot call through a pointer -- needs the length as
+    // well as the base address.
+    if (name == "interactive_params_size" && type == TypeInt) {
+        *(int*)val = (int)group->m_interactive_arena_size;
+        return true;
+    }
     if (name == "device_interactive_params" && type.basetype == TypeDesc::PTR) {
         *(void**)val = group->m_device_interactive_arena.d_get();
         return true;

@@ -41,28 +41,48 @@ typedef VK_GLOBAL osl_vk_abi::TriangleIndices* GlobalTri;
 // module fails verification ("Type too small for ZExt"), i.e. clspv aborts.
 unsigned long long get_global_id(unsigned int dim);
 
-// Synthesised by the module builder: runs material `shader_id` on `sg`.
-extern "C" void osl_vk_shade_dispatch(GlobalPtr sg, int shader_id);
+// Synthesised by the module builder: runs material `shader_id` on `sg`.  The
+// third argument is the storage buffer the kernel was handed, because the
+// interactive-parameter region a group reads from lives at an offset inside
+// it that only the host knows per frame.
+extern "C" void osl_vk_shade_dispatch (GlobalPtr sg, int shader_id,
+                                       GlobalPtr base);
 
 // One restricted dispatcher per material: each can only reach its own group
 // (plus the light group), which is what keeps a per-material shading kernel
 // from carrying every shader.  The module builder fills these in.
-extern "C" void osl_vk_shade_dispatch_0(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_1(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_2(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_3(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_4(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_5(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_6(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_7(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_8(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_9(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_10(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_11(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_12(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_13(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_14(GlobalPtr sg, int shader_id);
-extern "C" void osl_vk_shade_dispatch_15(GlobalPtr sg, int shader_id);
+extern "C" void osl_vk_shade_dispatch_0 (GlobalPtr sg, int shader_id,
+                                         GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_1 (GlobalPtr sg, int shader_id,
+                                         GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_2 (GlobalPtr sg, int shader_id,
+                                         GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_3 (GlobalPtr sg, int shader_id,
+                                         GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_4 (GlobalPtr sg, int shader_id,
+                                         GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_5 (GlobalPtr sg, int shader_id,
+                                         GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_6 (GlobalPtr sg, int shader_id,
+                                         GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_7 (GlobalPtr sg, int shader_id,
+                                         GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_8 (GlobalPtr sg, int shader_id,
+                                         GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_9 (GlobalPtr sg, int shader_id,
+                                         GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_10 (GlobalPtr sg, int shader_id,
+                                          GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_11 (GlobalPtr sg, int shader_id,
+                                          GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_12 (GlobalPtr sg, int shader_id,
+                                          GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_13 (GlobalPtr sg, int shader_id,
+                                          GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_14 (GlobalPtr sg, int shader_id,
+                                          GlobalPtr base);
+extern "C" void osl_vk_shade_dispatch_15 (GlobalPtr sg, int shader_id,
+                                          GlobalPtr base);
 
 /// Material slots the device runtime can specialize a shading kernel for (0..15,
 /// see the instantiations at the end of this file).  Scenes with more shading
@@ -73,40 +93,40 @@ extern "C" void osl_vk_shade_dispatch_15(GlobalPtr sg, int shader_id);
 /// `if constexpr` each instantiation references exactly one of them, so the
 /// other groups become unreachable in that kernel and clspv drops their code.
 template <int MAT>
-inline void wave_shade_dispatch(GlobalPtr sg, int shader_id)
+inline void wave_shade_dispatch(GlobalPtr sg, int shader_id, GlobalPtr base)
 {
     if constexpr (MAT == 0)
-        osl_vk_shade_dispatch_0(sg, shader_id);
+        osl_vk_shade_dispatch_0(sg, shader_id, base);
     else if constexpr (MAT == 1)
-        osl_vk_shade_dispatch_1(sg, shader_id);
+        osl_vk_shade_dispatch_1(sg, shader_id, base);
     else if constexpr (MAT == 2)
-        osl_vk_shade_dispatch_2(sg, shader_id);
+        osl_vk_shade_dispatch_2(sg, shader_id, base);
     else if constexpr (MAT == 3)
-        osl_vk_shade_dispatch_3(sg, shader_id);
+        osl_vk_shade_dispatch_3(sg, shader_id, base);
     else if constexpr (MAT == 4)
-        osl_vk_shade_dispatch_4(sg, shader_id);
+        osl_vk_shade_dispatch_4(sg, shader_id, base);
     else if constexpr (MAT == 5)
-        osl_vk_shade_dispatch_5(sg, shader_id);
+        osl_vk_shade_dispatch_5(sg, shader_id, base);
     else if constexpr (MAT == 6)
-        osl_vk_shade_dispatch_6(sg, shader_id);
+        osl_vk_shade_dispatch_6(sg, shader_id, base);
     else if constexpr (MAT == 7)
-        osl_vk_shade_dispatch_7(sg, shader_id);
+        osl_vk_shade_dispatch_7(sg, shader_id, base);
     else if constexpr (MAT == 8)
-        osl_vk_shade_dispatch_8(sg, shader_id);
+        osl_vk_shade_dispatch_8(sg, shader_id, base);
     else if constexpr (MAT == 9)
-        osl_vk_shade_dispatch_9(sg, shader_id);
+        osl_vk_shade_dispatch_9(sg, shader_id, base);
     else if constexpr (MAT == 10)
-        osl_vk_shade_dispatch_10(sg, shader_id);
+        osl_vk_shade_dispatch_10(sg, shader_id, base);
     else if constexpr (MAT == 11)
-        osl_vk_shade_dispatch_11(sg, shader_id);
+        osl_vk_shade_dispatch_11(sg, shader_id, base);
     else if constexpr (MAT == 12)
-        osl_vk_shade_dispatch_12(sg, shader_id);
+        osl_vk_shade_dispatch_12(sg, shader_id, base);
     else if constexpr (MAT == 13)
-        osl_vk_shade_dispatch_13(sg, shader_id);
+        osl_vk_shade_dispatch_13(sg, shader_id, base);
     else if constexpr (MAT == 14)
-        osl_vk_shade_dispatch_14(sg, shader_id);
+        osl_vk_shade_dispatch_14(sg, shader_id, base);
     else
-        osl_vk_shade_dispatch_15(sg, shader_id);
+        osl_vk_shade_dispatch_15(sg, shader_id, base);
 }
 
 using namespace osl_vk_abi;
@@ -128,6 +148,11 @@ inline Vec3 mk(float x, float y, float z)
 inline Vec3 add(const Vec3& a, const Vec3& b) { return mk(a.x + b.x, a.y + b.y, a.z + b.z); }
 inline Vec3 sub(const Vec3& a, const Vec3& b) { return mk(a.x - b.x, a.y - b.y, a.z - b.z); }
 inline Vec3 mul(const Vec3& a, float s) { return mk(a.x * s, a.y * s, a.z * s); }
+// Divide, do not multiply by the reciprocal: the CPU's `La /= dot(...)`
+// (raytracer.h:327) divides, and `a * (1/s)` rounds twice, so the plane
+// normals -- and every u/v differential built from them -- would disagree by
+// an ulp on a fair fraction of triangles.
+inline Vec3 div(const Vec3& a, float s) { return mk(a.x / s, a.y / s, a.z / s); }
 inline Vec3 mulv(const Vec3& a, const Vec3& b) { return mk(a.x * b.x, a.y * b.y, a.z * b.z); }
 inline float dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline Vec3 cross(const Vec3& a, const Vec3& b)
@@ -149,20 +174,24 @@ inline Vec3 normalize(const Vec3& a)
     float l = length(a);
     return l > 0.0f ? mk(a.x / l, a.y / l, a.z / l) : a;
 }
-/// Two vectors spanning the plane perpendicular to `d` -- the same construction
-/// OSL's `ortho()` uses, so the texture derivatives line up with the CPU ones.
+/// Two vectors spanning the plane perpendicular to `d` -- the construction
+/// testrender's `ortho()` (src/testrender/raytracer.h:36, Duff et al. "Building
+/// an Orthonormal Basis, Revisited") uses.  The branchless OSL flavour that
+/// used to be here spans a *rotated* plane: both bases are orthonormal, but the
+/// ray differentials built from them pointed up to ~20 degrees away from the
+/// CPU's, and every surface derivative read off them (u/v differentials, and
+/// with them the gabor noise filter) came out differently.
 inline void ortho(const Vec3& d, Vec3& a, Vec3& b)
 {
     float len2 = dot(d, d);
     if (len2 > 0.0f) {
-        float inv  = 1.0f / len2;
-        float ayz  = -d.y - d.z;
-        float azz  = d.y - d.z;
-        float axx  = d.x + ayz * (d.y - d.z) * inv;
-        float ayy  = ayz + d.x * d.y * inv + d.z;
-        float azzz = d.x * d.z * inv + d.y + azz;
-        a = normalize(mk(axx, ayy, azzz));
-        b = normalize(cross(d, a));
+        const Vec3 n = d;  // already normalised by the caller
+        const float sign
+            = n.z < 0.0f ? -1.0f : 1.0f;  // copysignf (1, n.z)
+        const float aa = -1.0f / (sign + n.z);
+        const float bb = n.x * n.y * aa;
+        a = mk(1.0f + sign * n.x * n.x * aa, sign * bb, -sign * n.x);
+        b = mk(bb, sign + n.y * n.y * aa, -n.y);
     } else {
         a = mk(0.0f, 1.0f, 0.0f);
         b = mk(0.0f, 0.0f, 1.0f);
@@ -5799,10 +5828,17 @@ inline void fill_globals(VK_GLOBAL ShaderGlobals* sg, const SceneView& s,
     // dPdu/dPdv from the uv parameterisation rather than from the triangle
     // edges -- a textured shader sees the same footprint either way, but a uv
     // shader ("uv" in render-uv) reads u/v directly.
-    float uu   = hit.u;
-    float vv   = hit.v;
-    Vec3 dPdu  = sub(vb, va);
-    Vec3 dPdv  = sub(vc, va);
+    // Defaults are the CPU's: `Scene::uv` returns Dual2<Vec2>(Vec2(0, 0))
+    // when the primitive carries no texcoords (raytracer.h:302), and when the
+    // triangle's uv parameterisation is degenerate `det == 0` leaves dPdu/dPdv
+    // at the zero the memset at simpleraytracer.cpp:946 wrote.  Keeping the
+    // barycentrics or the edge vectors here instead made uv-less meshes (an OBJ
+    // without `vt`) shade from a different (u,v) and a different dPdu than the
+    // reference.
+    float uu  = 0.0f;
+    float vv  = 0.0f;
+    Vec3 dPdu = mk(0.0f, 0.0f, 0.0f);
+    Vec3 dPdv = mk(0.0f, 0.0f, 0.0f);
     // The corner uvs are kept outside the branch: the screen-space
     // differentials below are built from the same interpolation weights.
     bool have_uv = false;
@@ -5869,19 +5905,22 @@ inline void fill_globals(VK_GLOBAL ShaderGlobals* sg, const SceneView& s,
     // (dudx = 1/width, dvdy = 1/height) described a whole screen of uv per
     // pixel, so OIIO's ellipse saw a footprint orders of magnitude too large
     // and every textured surface was sampled from a far too coarse mip --
-    // the shaderball ground came out visibly blurred.  They stay as the
-    // fallback for geometry that carries no uv at all.
-    float dudx = 1.0f / (float)p->width;
+    // the shaderball ground came out visibly blurred.  For geometry with no
+    // uv at all the CPU hands the shader a zero footprint
+    // (raytracer.h:302-303: Dual2<Vec2>(Vec2(0, 0))), so the fallback here is
+    // zero as well -- 1/width described a whole screen of uv per pixel and
+    // made OIIO pick a mip the reference never picks.
+    float dudx = 0.0f;
     float dudy = 0.0f;
     float dvdx = 0.0f;
-    float dvdy = 1.0f / (float)p->height;
+    float dvdy = 0.0f;
     if (have_uv) {
         Vec3 La = cross(Ns, sub(vc, vb));
-        La      = mul(La, 1.0f / dot(sub(va, vb), La));
+        La      = div(La, dot(sub(va, vb), La));
         Vec3 Lb = cross(Ns, sub(va, vc));
-        Lb      = mul(Lb, 1.0f / dot(sub(vb, vc), Lb));
+        Lb      = div(Lb, dot(sub(vb, vc), Lb));
         Vec3 Lc = cross(Ns, sub(vb, va));
-        Lc      = mul(Lc, 1.0f / dot(sub(vc, va), Lc));
+        Lc      = div(Lc, dot(sub(vc, va), Lc));
         float xa = dot(La, dPdx), xb = dot(Lb, dPdx), xc = dot(Lc, dPdx);
         float ya = dot(La, dPdy), yb = dot(Lb, dPdy), yc = dot(Lc, dPdy);
         dudx     = xa * tax + xb * tbx + xc * tcx;
@@ -6314,7 +6353,7 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                              (VK_GLOBAL const unsigned char*)base);
                 *(GlobalI64)((GlobalPtr)sg + kOffRenderstate) = 16;
                 *(GlobalI64)((GlobalPtr)sg + kOffCi)          = -1;
-                wave_shade_dispatch<MAT>((GlobalPtr)sg, lightShaderID);
+                wave_shade_dispatch<MAT>((GlobalPtr)sg, lightShaderID, base);
                 long long lci = *(GlobalI64)((GlobalPtr)sg + kOffCi);
                 if (lci >= 0) {
                     const VK_GLOBAL ClosureComponentVK* lcomp
@@ -6398,7 +6437,7 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             sg->raytype                                   = (b > 0) ? 16 : 1;
             *(GlobalI64)((GlobalPtr)sg + kOffRenderstate) = 16;
             *(GlobalI64)((GlobalPtr)sg + kOffCi)          = -1;
-            wave_shade_dispatch<MAT>((GlobalPtr)sg, p->bg_shader_id);
+            wave_shade_dispatch<MAT>((GlobalPtr)sg, p->bg_shader_id, base);
             const Vec3 Le
                 = background_closure_color(sg, *(GlobalI64)((GlobalPtr)sg + kOffCi));
             L = add(L, mulv(w, Le));
@@ -6454,7 +6493,7 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             *(GlobalI64)((GlobalPtr)sg + kOffRenderstate) = 16;
             *(GlobalI64)((GlobalPtr)sg + kOffCi)          = -1;
 
-            wave_shade_dispatch<MAT>((GlobalPtr)sg, shaderID);
+            wave_shade_dispatch<MAT>((GlobalPtr)sg, shaderID, base);
 
             float er = 0.0f, eg = 0.0f, eb = 0.0f;  // emitted
             // All the closures this material produced are delta closures
@@ -6571,6 +6610,24 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             do {
                 if (b == p->max_bounces)
                     break;
+                // `-albedo SCALE` stops the path on its first hit and reports
+                // the composite BSDF's own albedo instead of tracing further
+                // (simpleraytracer.cpp:1130-1135: Le has just been added, then
+                // `path_radiance += path_weight * bsdf.get_albedo(-sg.I) *
+                // show_albedo_scale; break;`).  `ce_albedo` already holds the
+                // component weight folded into the lobe's `get_albedo`, so the
+                // sum over the slots is `CompositeBSDF::get_albedo` exactly
+                // (shading.h:356-361: `weights[i] * bsdfs[i]->get_albedo`).
+                // `prepare` only rewrites the pick pdfs, never the weights, so
+                // the slot values collected above are already final.
+                if (p->show_albedo_scale > 0.0f) {
+                    Vec3 alb = mk(0.0f, 0.0f, 0.0f);
+                    for (int i = 0; i < ncomp; ++i)
+                        alb = add(alb, ce_albedo(base, p, pix, i));
+                    const float sc = p->show_albedo_scale;
+                    L = add(L, mulv(w, mulv(alb, mk(sc, sc, sc))));
+                    break;
+                }
                 // A material that produced no lobe at all (`Ci` empty or a
                 // closure tree the device cannot flatten) has nothing to sample
                 // and nothing to evaluate: the path dies here, the way the CPU's

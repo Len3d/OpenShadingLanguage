@@ -27,6 +27,7 @@
 #include "vulkan_legalize.h"
 #include "vulkan_types.h"
 
+#include <cstddef>
 #include <set>
 #include <string>
 #include <vector>
@@ -1072,9 +1073,15 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
         llvm::Value* null1
             = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr1));
 
-        // ---- osl_vk_shade_dispatch(ptr AS1 sg, i32 material) ----
+        // ---- osl_vk_shade_dispatch(ptr AS1 sg, i32 material, ptr AS1 base) --
+        //
+        // `base` is the frame storage buffer the kernel was handed: the
+        // dispatcher reads the interactive-parameter region out of the
+        // FrameParams at its head (see the iparam_offset comment in
+        // vulkan_types.h), because the region's offset and stride are layout
+        // decisions the host makes per frame and the module cannot bake in.
         llvm::FunctionType* dtype
-            = llvm::FunctionType::get(vd, { ptr1, i32 }, false);
+            = llvm::FunctionType::get(vd, { ptr1, i32, ptr1 }, false);
         // ---- the material dispatchers --------------------------------------
         //
         // The group entry points take (sg, groupdata, userdata, output,
@@ -1085,8 +1092,11 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
         // initialised" flag that osl_init_group_* clears.  With a null pointer
         // that flag reads the frame header and the parameter stores land there
         // too, so the material silently renders with a garbage closure weight.
-        // userdata / output / interactive stay null: they are proved dead by
-        // the optimizer in this backend.
+        // interactive is real too when the scene has any: a group with an
+        // `[[ int interactive=1 ]]` symbol loads its value from that block
+        // (backendllvm.cpp:237-244), so a null turns the layer's read into an
+        // out-of-bounds access.  userdata / output stay null: they *are* dead
+        // in this backend, the optimizer leaves both `nocapture readnone`.
         auto build_dispatch = [&](const std::string& name,
                                   const std::vector<size_t>& allowed) -> bool {
             llvm::Function* dispatch = render->getFunction(name);
@@ -1097,7 +1107,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                 out_log = name + " is already defined";
                 return false;
             }
-            if (dispatch->arg_size() != 2
+            if (dispatch->arg_size() != 3
                 || dispatch->getFunctionType() != dtype) {
                 out_log = name + " has an unexpected signature";
                 return false;
@@ -1105,6 +1115,26 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
             llvm::BasicBlock* bb
                 = llvm::BasicBlock::Create(ctx, "entry", dispatch);
             llvm::IRBuilder<> b(bb);
+            // These two loads have to go in *before* the switch: the switch
+            // terminates the entry block, and an instruction inserted after a
+            // terminator is malformed IR that the verifier cannot even walk
+            // (it took the whole module assembly down with an access violation
+            // the first time they were emitted after it).
+            llvm::Type* i8t  = llvm::Type::getInt8Ty(ctx);
+            llvm::Type* i64t = llvm::Type::getInt64Ty(ctx);
+            llvm::Value* base = dispatch->getArg(2);
+            llvm::Value* stride
+                = b.CreateLoad(i32, b.CreateConstGEP1_32(
+                                         i8t, base,
+                                         (unsigned)offsetof(
+                                             osl_vk_abi::FrameParams,
+                                             iparam_stride)));
+            llvm::Value* region
+                = b.CreateLoad(i64t, b.CreateConstGEP1_32(
+                                          i8t, base,
+                                          (unsigned)offsetof(
+                                              osl_vk_abi::FrameParams,
+                                              iparam_offset)));
             llvm::SwitchInst* sw = b.CreateSwitch(
                 dispatch->getArg(1),
                 llvm::BasicBlock::Create(ctx, "none", dispatch),
@@ -1120,12 +1150,21 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                 llvm::Value* gd = cb.CreateConstGEP1_32(
                     llvm::Type::getInt8Ty(ctx), dispatch->getArg(0),
                     (unsigned)osl_vk_abi::kGroupDataOffset);
+                // This case's block: `region + material * stride`.  A zero
+                // stride means the scene declares no interactive parameters at
+                // all, and null is what the dispatcher always passed then.
+                llvm::Value* off = cb.CreateAdd(
+                    region, cb.CreateMul(cb.getInt64((uint64_t)i),
+                                         cb.CreateSExt(stride, i64t)));
+                llvm::Value* ip = cb.CreateSelect(
+                    cb.CreateICmpNE(stride, cb.getInt32(0)),
+                    cb.CreateGEP(i8t, base, off), null1);
                 for (auto& ename : entries[i]) {
                     llvm::Function* F = render->getFunction(prefixes[i] + ename);
                     if (!F)
                         continue;
                     cb.CreateCall(F, { dispatch->getArg(0), gd, null1, null1,
-                                       cb.getInt32(0), null1 });
+                                       cb.getInt32(0), ip });
                 }
                 cb.CreateRetVoid();
             }

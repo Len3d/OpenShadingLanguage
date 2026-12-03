@@ -80,6 +80,8 @@ typedef VK_GLOBAL long long* GlobalI64Ptr;
 typedef VK_GLOBAL const long long* GlobalI64CPtr;
 typedef VK_GLOBAL float* GlobalFloatPtr;
 typedef VK_GLOBAL const float* GlobalFloatCPtr;
+typedef VK_GLOBAL int* GlobalIntPtr;
+typedef VK_GLOBAL const int* GlobalIntCPtr;
 // (TexSlot lives further down; its global pointer typedef is declared there.)
 
 static_assert(sizeof(ClosureComponent) == 16, "ClosureComponent must be 16 bytes");
@@ -402,6 +404,226 @@ vk_noise_perlin3 (VKDual x, VKDual y, VKDual z)
         vk_noise_trilerp (v000, v100, v010, v110, v001, v101, v011, v111, u,
                           v, w),
         0.9820f);
+}
+
+// ---------------------------------------------------------------------------
+// The two-argument (2D) noise lattices
+// ---------------------------------------------------------------------------
+//
+// `noise ("uperlin", s, t)` and `noise ("simplex", s, t)` -- the two-float
+// forms -- are emitted as `osl_<type>noise_vff`: a Vec3 result, two float
+// inputs.  They are a *separate* lattice from the 3D one above, and the
+// constants differ, so they cannot reuse vk_noise_perlin3:
+//
+//   * perlin -- oslnoise.h:1338 (scalar) / 1363 (grad only).  The two lattice
+//     keys hash as `inthash (k0, k1)` (oslnoise.h:239, whose start_val encodes
+//     len = 2), the corners blend with OIIO::bilerp (fmath.h:417) instead of
+//     trilerp, and the result is scaled by 0.6616f (scale2) instead of 0.9820f
+//     (oslnoise.h:1035-1039).
+//   * the vector-valued forms go through HashVector (oslnoise.h:1105): one
+//     32-bit hash per lattice corner, sliced up by `sliceup` into three
+//     8-bit keys, one per output channel.  So channel `c` of the result is the
+//     same perlin field hashed with `(h >> (8*c)) & 0xFF`.
+//   * cell -- oslnoise.h:462 with IntHashNoiseBase::hashFloat (oslnoise.h:377):
+//     `bits_to_01 (inthash (ifloor(x), ifloor(y)))`.  The vector form appends
+//     the channel index as a third key, i.e. `inthash (k0, k1, channel)`.
+//   * simplex -- sfm_simplex.h:619 (simplexnoise2), with `scramble` (sfm_simplex.h:355)
+//     as its per-corner hash and the 8-entry 2D gradient table
+//     (sfm_simplex.h:84) written out as the bit masks that grad2 builds
+//     (sfm_simplex.h:390-406), since a static table would be a global
+//     initializer this translation unit cannot have.
+//   * `snoise` is the signed perlin field (no 0.5*(x+1)) and `usimplex` is
+//     0.5*(simplex+1) (oslnoise.h:2993).
+
+// Two-key inthash: oslnoise.h:239-248 with len = 2.
+VK_NOISE_INLINE int
+vk_lattice_hash2 (int x, int y)
+{
+    unsigned start_val = 0xdeadbeefu + (2u << 2) + 13u;
+    unsigned a         = start_val + (unsigned)x;
+    unsigned b         = start_val + (unsigned)y;
+    return (int)vk_bjfinal (a, b, start_val);
+}
+
+// The per-corner hash of a 2D lattice cell: HashScalar (oslnoise.h:1052) when
+// `ch` is negative, else channel `ch` of HashVector (oslnoise.h:1112-1115 /
+// sliceup at 1096, which keeps the low three bytes).
+VK_NOISE_INLINE int
+vk_lattice_hash2_ch (int x, int y, int ch)
+{
+    unsigned h = (unsigned)vk_lattice_hash2 (x, y);
+    if (ch < 0)
+        return (int)h;
+    return (int)((h >> (unsigned)(8 * ch)) & 0xFFu);
+}
+
+// bits_to_01 (oslnoise.h:135): a full 32-bit hash mapped onto [0,1].
+VK_NOISE_INLINE float
+vk_bits_to_01 (unsigned bits)
+{
+    const float convert
+        = (float)(1.0 / 4294967295.0);  // 1 / (2^32 - 1), same rounding as the
+                                        // host's double-precision constant
+    return (float)bits * convert;
+}
+
+// `fade` on a plain float: oslnoise.h:909 with `t * t * t * (t * (t*6 - 15) + 10)`
+// evaluated left to right, which is what the host's float expression does.
+VK_NOISE_INLINE float
+vk_noise_fade1 (float t)
+{
+    float t2 = t * t;
+    return t2 * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
+// OIIO::bilerp, fmath.h:417, in its exact float order.
+VK_NOISE_INLINE float
+vk_noise_bilerp (float v0, float v1, float v2, float v3, float s, float t)
+{
+    float s1 = 1.0f - s;
+    return (1.0f - t) * (v0 * s1 + v1 * s) + t * (v2 * s1 + v3 * s);
+}
+
+// grad(hash,x,y) -- oslnoise.h:934.  (x,y) chooses between the two
+// components, then the low two hash bits pick the signs.
+VK_NOISE_INLINE float
+vk_noise_grad2 (int hash, float x, float y)
+{
+    int h    = hash & 7;
+    float u  = (h < 4) ? x : y;
+    float v  = 2.0f * ((h < 4) ? y : x);
+    float uu = (h & 1) ? -u : u;
+    float vv = (h & 2) ? -v : v;
+    return uu + vv;
+}
+
+// perlin (float&, HashScalar|HashVector, x, y): oslnoise.h:1338-1376.
+VK_NOISE_INLINE float
+vk_noise_perlin2 (float x, float y, int ch)
+{
+    int X    = vk_ifloor (x);
+    int Y    = vk_ifloor (y);
+    float fx = x - (float)X;
+    float fy = y - (float)Y;
+
+    float u = vk_noise_fade1 (fx);
+    float v = vk_noise_fade1 (fy);
+
+    float v00 = vk_noise_grad2 (vk_lattice_hash2_ch (X, Y, ch), fx, fy);
+    float v10 = vk_noise_grad2 (vk_lattice_hash2_ch (X + 1, Y, ch), fx - 1.0f,
+                                fy);
+    float v01 = vk_noise_grad2 (vk_lattice_hash2_ch (X, Y + 1, ch), fx,
+                                fy - 1.0f);
+    float v11 = vk_noise_grad2 (vk_lattice_hash2_ch (X + 1, Y + 1, ch),
+                                fx - 1.0f, fy - 1.0f);
+
+    return 0.6616f * vk_noise_bilerp (v00, v10, v01, v11, u, v);
+}
+
+// CellNoise / HashNoise on two floats: oslnoise.h:377-386.  Channel `ch`
+// appends it as a third hash key; `ch < 0` is the scalar form.
+VK_NOISE_INLINE float
+vk_noise_cell2 (float x, float y, int ch)
+{
+    int X = vk_ifloor (x);
+    int Y = vk_ifloor (y);
+    unsigned h
+        = ch < 0 ? (unsigned)vk_lattice_hash2 (X, Y)
+                 : (unsigned)vk_lattice_hash (X, Y, ch);
+    return vk_bits_to_01 (h);
+}
+
+// 2D simplex gradients: fast_simplex::grad2 (sfm_simplex.h:383-407) with the
+// eight directions of fast_grad2::lut_wide (sfm_simplex.h:85-87) expressed as
+// the masks that lut was compiled into.
+VK_NOISE_INLINE float
+vk_simplex_grad2_x (int idx)
+{
+    int bit = 1 << idx;
+    float g = 0.0f;
+    if (bit & 0x8A)  // indices 1, 3, 7
+        g = 1.0f;
+    if (bit & 0x15)  // indices 0, 2, 4
+        g = -1.0f;
+    return g;
+}
+
+VK_NOISE_INLINE float
+vk_simplex_grad2_y (int idx)
+{
+    int bit = 1 << idx;
+    float g = 0.0f;
+    if (bit & 0x58)  // indices 3, 4, 6
+        g = 1.0f;
+    if (bit & 0xA1)  // indices 0, 5, 7
+        g = -1.0f;
+    return g;
+}
+
+// simplexnoise2 -- sfm_simplex.h:619-736, scalar path with the analytic
+// derivative dropped (the value-only entry points never ask for it).
+VK_NOISE_INLINE float
+vk_noise_simplex2 (float x, float y, int seed)
+{
+    const float F2 = 0.366025403f;   // 0.5*(sqrt(3)-1)
+    const float G2 = 0.211324865f;   // (3-sqrt(3))/6
+
+    float s  = (x + y) * F2;
+    float xs = x + s;
+    float ys = y + s;
+    int i    = vk_ifloor (xs);
+    int j    = vk_ifloor (ys);
+
+    float t  = (float)(i + j) * G2;
+    float X0 = (float)i - t;
+    float Y0 = (float)j - t;
+    float x0 = x - X0;
+    float y0 = y - Y0;
+
+    int i1 = (x0 > y0) ? 1 : 0;
+    int j1 = i1 ? 0 : 1;
+
+    float x1 = x0 - (float)i1 + G2;
+    float y1 = y0 - (float)j1 + G2;
+    float x2 = x0 - 1.0f + 2.0f * G2;
+    float y2 = y0 - 1.0f + 2.0f * G2;
+
+    // scramble (i, j, seed) then h & 7: sfm_simplex.h:355-359 and 383-407.
+    unsigned s0 = vk_bjfinal ((unsigned)i, (unsigned)j,
+                              (unsigned)seed ^ 0xdeadbeefu);
+    unsigned s1 = vk_bjfinal ((unsigned)(i + i1), (unsigned)(j + j1),
+                              (unsigned)seed ^ 0xdeadbeefu);
+    unsigned s2 = vk_bjfinal ((unsigned)(i + 1), (unsigned)(j + 1),
+                              (unsigned)seed ^ 0xdeadbeefu);
+    int idx0 = (int)(s0 & 7u);
+    int idx1 = (int)(s1 & 7u);
+    int idx2 = (int)(s2 & 7u);
+
+    float t0 = 0.5f - x0 * x0 - y0 * y0;
+    float t20 = t0 * t0;
+    float t40 = t20 * t20;
+    float n0 = t40 * (vk_simplex_grad2_x (idx0) * x0
+                      + vk_simplex_grad2_y (idx0) * y0);
+    if (t0 < 0.0f)
+        n0 = 0.0f;
+
+    float t1 = 0.5f - x1 * x1 - y1 * y1;
+    float t21 = t1 * t1;
+    float t41 = t21 * t21;
+    float n1 = t41 * (vk_simplex_grad2_x (idx1) * x1
+                      + vk_simplex_grad2_y (idx1) * y1);
+    if (t1 < 0.0f)
+        n1 = 0.0f;
+
+    float t2 = 0.5f - x2 * x2 - y2 * y2;
+    float t22 = t2 * t2;
+    float t42 = t22 * t22;
+    float n2 = t42 * (vk_simplex_grad2_x (idx2) * x2
+                      + vk_simplex_grad2_y (idx2) * y2);
+    if (t2 < 0.0f)
+        n2 = 0.0f;
+
+    return 64.0f * (n0 + n1 + n2);
 }
 
 }  // namespace
@@ -1279,6 +1501,892 @@ osl_noise_fv (GlobalPtr x_)
                                  vk_dual (x[1], 0.0f, 0.0f),
                                  vk_dual (x[2], 0.0f, 0.0f));
     return 0.5f * (p.val + 1.0f);
+}
+
+
+// ---------------------------------------------------------------------------
+// The two-argument noise entry points (`osl_<type>noise_vff`)
+// ---------------------------------------------------------------------------
+//
+// opnoise.cpp's Noise / SNoise / CellNoise / SimplexNoise / USimplexNoise
+// operator() (Vec3&, float, float): a Vec3 result whose three channels each
+// hash with a different key (see vk_lattice_hash2_ch / vk_simplex_grad2_x).
+// Nothing here takes derivatives -- the value-only form is what the generic
+// `noise(type, s, t)` in a shader resolves to when the result feeds a closure
+// weight.
+
+/// `noise("uperlin", s, t)` / `noise("noise", s, t)`: unsigned perlin in [0,1].
+void
+osl_noise_vff (GlobalPtr r_, float x, float y)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f * (vk_noise_perlin2 (x, y, c) + 1.0f);
+}
+
+
+/// `noise("perlin", s, t)` / `noise("snoise", s, t)`: signed perlin, [-1,1].
+void
+osl_snoise_vff (GlobalPtr r_, float x, float y)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_perlin2 (x, y, c);
+}
+
+
+/// `noise("cell", s, t)`: constant inside each unit cell, [0,1].
+void
+osl_cellnoise_vff (GlobalPtr r_, float x, float y)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_cell2 (x, y, c);
+}
+
+
+/// `noise("simplex", s, t)`: signed simplex, approximately [-1,1].
+void
+osl_simplexnoise_vff (GlobalPtr r_, float x, float y)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = vk_noise_simplex2 (x, y, c);
+}
+
+
+/// `noise("usimplex", s, t)`: unsigned simplex in [0,1].
+void
+osl_usimplexnoise_vff (GlobalPtr r_, float x, float y)
+{
+    GlobalFloatPtr r = (GlobalFloatPtr)r_;
+    for (int c = 0; c < 3; ++c)
+        r[c] = 0.5f * (vk_noise_simplex2 (x, y, c) + 1.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Gabor noise, for the runtime-dispatched entry point
+// ---------------------------------------------------------------------------
+//
+// A shader whose noise type is a string the compiler cannot resolve (`param
+// string noise_type "gabor" [[int lockgeom=0]]`) reaches the device as one
+// call to `osl_genericnoise_dvdfdf`, which has to serve every noise type at
+// run time -- the per-type kernels above are invisible to it.  Gabor is the
+// only type in that set without a closed form: OSL builds it as sparse
+// convolution (Lagae et al.) over the 3x3x3 cells around the sample, each cell
+// holding a Poisson-distributed number of randomly placed, oriented and phased
+// Gabor impulses, and -- when the footprint allows -- each impulse is squeezed
+// through the pixel filter before the 2D slice of its kernel is evaluated.
+// The code below follows src/liboslnoise/gabornoise.cpp and gabornoise.h
+// function by function; the comment references are to those two files.
+//
+// Two departures, both forced by the device.  The CPU keeps its filter state
+// in a Matrix33/Matrix22 pair inside GaborParams; a struct-shaped argument or
+// return value here would leave the `alloca` that the note above VKDual
+// warns about, so everything is flattened to scalars and passed by value.
+// And the handful of constants the CPU forms in double (`1.33333 * M_PI`,
+// `1/(4*pi^2)`, the `2.0` Gabor frequency) are formed in float, which moves
+// `a` by ~1e-7 relative -- five orders of magnitude below the 0.03 tolerance
+// the noise testsuite judges by.
+
+VK_NOISE_INLINE float
+vk_clampf (float x, float lo, float hi)
+{
+    return (x < lo) ? lo : ((x > hi) ? hi : x);
+}
+
+VK_NOISE_INLINE float
+vk_maxf (float a, float b)
+{
+    return a > b ? a : b;
+}
+
+/// OIIO::wrap(float, period) (gabornoise.h:184-191), periodic noise only.
+VK_NOISE_INLINE float
+vk_wrap1 (float s, float period)
+{
+    period = __builtin_floorf (period);
+    if (period < 1.0f)
+        period = 1.0f;
+    return s - period * __builtin_floorf (s / period);
+}
+
+VK_NOISE_INLINE Vec3
+vk_v3 (float x, float y, float z)
+{
+    Vec3 v;
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return v;
+}
+
+/// gabor_mul_m22_v2 (gabornoise.h:143-149), returning by value: an out
+/// parameter would be a pointer into a local, i.e. an `alloca`.
+struct VKVec2 {
+    float x, y;
+};
+
+VK_NOISE_INLINE VKVec2
+vk_v2 (float x, float y)
+{
+    VKVec2 v;
+    v.x = x;
+    v.y = y;
+    return v;
+}
+
+/// Imath's Vec3::dot, in its left-to-right order.
+VK_NOISE_INLINE float
+vk_v3_dot (Vec3 a, Vec3 b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+VK_NOISE_INLINE Vec3
+vk_v3_cross (Vec3 a, Vec3 b)
+{
+    return vk_v3 (a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z,
+                  a.x * b.y - a.y * b.x);
+}
+
+/// Imath's Vec3::normalize divides component by component instead of
+/// multiplying by the reciprocal length (ImathVec.h:2083-2101), and the Gabor
+/// code feeds the result straight back into dot products -- keep the divide.
+VK_NOISE_INLINE Vec3
+vk_v3_normalize (Vec3 a)
+{
+    float l = __builtin_sqrtf (vk_v3_dot (a, a));
+    if (l == 0.0f)
+        return a;
+    return vk_v3 (a.x / l, a.y / l, a.z / l);
+}
+
+/// The four-key inthash of oslnoise.h:262-274, the seed of fast_rng.  By
+/// value: the CPU version takes three pointers, and a pointer to a local is
+/// exactly the shape this file must not produce.
+VK_NOISE_INLINE unsigned
+vk_inthash4 (unsigned k0, unsigned k1, unsigned k2, unsigned k3)
+{
+    unsigned start = 0xdeadbeefu + (4u << 2) + 13u;
+    unsigned a = start + k0, b = start + k1, c = start + k2;
+    a -= c;
+    a ^= vk_rotl32 (c, 4);
+    c += b;
+    b -= a;
+    b ^= vk_rotl32 (a, 6);
+    a += c;
+    c -= b;
+    c ^= vk_rotl32 (b, 8);
+    b += a;
+    a -= c;
+    a ^= vk_rotl32 (c, 16);
+    c += b;
+    b -= a;
+    b ^= vk_rotl32 (a, 19);
+    a += c;
+    c -= b;
+    c ^= vk_rotl32 (b, 4);
+    b += a;
+    a += k3;
+    return vk_bjfinal (a, b, c);
+}
+
+/// A Dual2<Vec2>: only the 2D kernel argument needs one.
+struct VKDual2 {
+    VKDual x, y;
+};
+
+/// A Dual2<Vec3>: positions, differences and impulses all travel as one.
+struct VKDual3 {
+    VKDual x, y, z;
+};
+
+VK_NOISE_INLINE VKDual2
+vk_d2 (VKDual x, VKDual y)
+{
+    VKDual2 d;
+    d.x = x;
+    d.y = y;
+    return d;
+}
+
+VK_NOISE_INLINE VKDual3
+vk_d3 (VKDual x, VKDual y, VKDual z)
+{
+    VKDual3 d;
+    d.x = x;
+    d.y = y;
+    d.z = z;
+    return d;
+}
+
+VK_NOISE_INLINE VKDual3
+vk_d3_sub (VKDual3 a, VKDual3 b)
+{
+    return vk_d3 (vk_dual_sub (a.x, b.x), vk_dual_sub (a.y, b.y),
+                  vk_dual_sub (a.z, b.z));
+}
+
+VK_NOISE_INLINE VKDual3
+vk_d3_mulf (VKDual3 a, float k)
+{
+    return vk_d3 (vk_dual_mulf (a.x, k), vk_dual_mulf (a.y, k),
+                  vk_dual_mulf (a.z, k));
+}
+
+/// Dual2<Vec2>::dot(Dual2<Vec2>): the value dot, then the two chain-rule
+/// terms.
+VK_NOISE_INLINE VKDual
+vk_d2_dotd (VKDual2 a, VKDual2 b)
+{
+    return vk_dual (a.x.val * b.x.val + a.y.val * b.y.val,
+                    a.x.dx * b.x.val + a.y.dx * b.y.val
+                        + a.x.val * b.x.dx + a.y.val * b.y.dx,
+                    a.x.dy * b.x.val + a.y.dy * b.y.val
+                        + a.x.val * b.x.dy + a.y.val * b.y.dy);
+}
+
+/// dot(Vec2, Dual2<Vec2>) -- the omega is not a dual, only x is.
+VK_NOISE_INLINE VKDual
+vk_d2_dotv (float ox, float oy, VKDual2 b)
+{
+    return vk_dual (ox * b.x.val + oy * b.y.val, ox * b.x.dx + oy * b.y.dx,
+                    ox * b.x.dy + oy * b.y.dy);
+}
+
+VK_NOISE_INLINE VKDual
+vk_d3_dotd (VKDual3 a, VKDual3 b)
+{
+    return vk_dual (vk_v3_dot (vk_v3 (a.x.val, a.y.val, a.z.val),
+                               vk_v3 (b.x.val, b.y.val, b.z.val)),
+                    a.x.dx * b.x.val + a.y.dx * b.y.val + a.z.dx * b.z.val
+                        + a.x.val * b.x.dx + a.y.val * b.y.dx
+                        + a.z.val * b.z.dx,
+                    a.x.dy * b.x.val + a.y.dy * b.y.val + a.z.dy * b.z.val
+                        + a.x.val * b.x.dy + a.y.val * b.y.dy
+                        + a.z.val * b.z.dy);
+}
+
+/// dot(Vec3, Dual2<Vec3>).
+VK_NOISE_INLINE VKDual
+vk_d3_dotv (Vec3 a, VKDual3 b)
+{
+    return vk_dual (vk_v3_dot (a, vk_v3 (b.x.val, b.y.val, b.z.val)),
+                    vk_v3_dot (a, vk_v3 (b.x.dx, b.y.dx, b.z.dx)),
+                    vk_v3_dot (a, vk_v3 (b.x.dy, b.y.dy, b.z.dy)));
+}
+
+/// Dual2<float> exp: d/dx exp(u) = exp(u) * du, one factor for both slots.
+VK_NOISE_INLINE VKDual
+vk_dual_exp (VKDual a)
+{
+    float e = __builtin_expf (a.val);
+    return vk_dual (e, e * a.dx, e * a.dy);
+}
+
+/// Dual2<float> cos: the derivative factor is -sin(u).
+VK_NOISE_INLINE VKDual
+vk_dual_cos (VKDual a)
+{
+    float s = -__builtin_sinf (a.val);
+    return vk_dual (__builtin_cosf (a.val), s * a.dx, s * a.dy);
+}
+
+/// Matrix22 from Imath, flattened to its four entries m[i][j].  The Gabor
+/// filter only ever needs a symmetric 2x2, but the same code multiplies it
+/// with the (non-symmetric) screen-to-tangent map first, so keep the order.
+struct VKMat22 {
+    float m00, m01, m10, m11;
+};
+
+VK_NOISE_INLINE VKMat22
+vk_m22 (float m00, float m01, float m10, float m11)
+{
+    VKMat22 m;
+    m.m00 = m00;
+    m.m01 = m01;
+    m.m10 = m10;
+    m.m11 = m11;
+    return m;
+}
+
+VK_NOISE_INLINE VKMat22
+vk_m22_add (VKMat22 a, VKMat22 b)
+{
+    return vk_m22 (a.m00 + b.m00, a.m01 + b.m01, a.m10 + b.m10,
+                   a.m11 + b.m11);
+}
+
+/// ImathMatrix.h's Matrix22 operator*: tmp[i][j] = sum_k a[i][k] * b[k][j].
+VK_NOISE_INLINE VKMat22
+vk_m22_mul (VKMat22 a, VKMat22 b)
+{
+    return vk_m22 (a.m00 * b.m00 + a.m01 * b.m10,
+                   a.m00 * b.m01 + a.m01 * b.m11,
+                   a.m10 * b.m00 + a.m11 * b.m10,
+                   a.m10 * b.m01 + a.m11 * b.m11);
+}
+
+VK_NOISE_INLINE VKMat22
+vk_m22_muls (VKMat22 a, float s)
+{
+    return vk_m22 (a.m00 * s, a.m01 * s, a.m10 * s, a.m11 * s);
+}
+
+/// gabor_mul_m22_v2 (gabornoise.h:143-149), returning by value: an out
+/// parameter would be a pointer into a local, i.e. an `alloca`.
+VK_NOISE_INLINE VKVec2
+vk_m22_mulv (VKMat22 m, VKVec2 v)
+{
+    VKVec2 r;
+    r.x = v.x * m.m00 + v.y * m.m10;
+    r.y = v.x * m.m01 + v.y * m.m11;
+    return r;
+}
+
+VK_NOISE_INLINE float
+vk_m22_det (VKMat22 a)
+{
+    return a.m00 * a.m11 - a.m10 * a.m01;
+}
+
+/// Imath's Matrix22::inverse (ImathMatrix.h:1837-1868): the inverse is
+/// (m11, -m01, -m10, m00) / r with r the determinant, and the |r| < 1 branch
+/// is an underflow guard -- it divides element by element unless one of them
+/// is so large that |r|/FLT_MIN no longer exceeds it, in which case the CPU
+/// gives up and returns the identity.
+VK_NOISE_INLINE VKMat22
+vk_m22_inv (VKMat22 a)
+{
+    VKMat22 s = vk_m22 (a.m11, -a.m01, -a.m10, a.m00);
+    float r   = a.m00 * a.m11 - a.m10 * a.m01;
+    if (__builtin_fabsf (r) >= 1.0f)
+        return vk_m22 (s.m00 / r, s.m01 / r, s.m10 / r, s.m11 / r);
+    float mr = __builtin_fabsf (r) / 1.17549435e-38f;
+    if (mr > __builtin_fabsf (s.m00) && mr > __builtin_fabsf (s.m01)
+        && mr > __builtin_fabsf (s.m10) && mr > __builtin_fabsf (s.m11))
+        return vk_m22 (s.m00 / r, s.m01 / r, s.m10 / r, s.m11 / r);
+    return vk_m22 (1.0f, 0.0f, 0.0f, 1.0f);
+}
+
+/// GaborParams (gabornoise.cpp:20-72) plus what gabor_setup_filter
+/// (:227-263) hangs off it.  The CPU's `local` Matrix33 is only used by
+/// multMatrix, which for M = cols(t, b, n) is (dot(v,t), dot(v,b), dot(v,n)),
+/// so the three unit vectors stand in for it.
+struct VKGabor {
+    Vec3 omega;  // anisotropic orientation, from NoiseParams' direction
+    Vec3 period;
+    int anisotropic, do_filter, periodic;
+    float weight, bandwidth, a, radius, radius2, radius3, radius_inv;
+    float lambda, sqrt_lambda_inv;
+    Vec3 N, T, B;  // the orthonormal frame of the filter
+    VKMat22 filter;
+    float det_filter;
+};
+
+/// `GaborParams(opt)` from the NoiseParams an `osl_init_noise_options` call
+/// left in the parameter block: [0] anisotropic, [1] do_filter, [2..4]
+/// direction, [5] bandwidth, [6] impulses.
+VK_NOISE_INLINE VKGabor
+vk_gabor_params (GlobalFloatCPtr opt)
+{
+    const GlobalIntCPtr oi = (const GlobalIntCPtr)opt;
+    VKGabor gp;
+    gp.omega           = vk_v3 (opt[2], opt[3], opt[4]);
+    gp.period          = vk_v3 (1.0f, 1.0f, 1.0f);
+    gp.anisotropic     = oi[0];
+    gp.do_filter       = oi[1];
+    gp.periodic        = 0;
+    gp.weight          = 1.0f;  // Gabor_Impulse_Weight
+    gp.bandwidth       = vk_clampf (opt[5], 0.01f, 100.0f);
+    gp.det_filter      = 1.0f;
+    float two_to_bw    = __builtin_exp2f (gp.bandwidth);
+    gp.a               = 2.0f
+                         * ((two_to_bw - 1.0f) / (two_to_bw + 1.0f))
+                         * 2.128934f;  // Gabor_Frequency * SQRT_PI_OVER_LN2
+    gp.radius     = __builtin_sqrtf (-__builtin_logf (0.02f) / 3.14159265f)
+                    / gp.a;  // -log(Gabor_Truncate) / pi
+    gp.radius2    = gp.radius * gp.radius;
+    gp.radius3    = gp.radius2 * gp.radius;
+    gp.radius_inv = 1.0f / gp.radius;
+    float impulses = vk_clampf (opt[6], 1.0f, 32.0f);
+    gp.lambda      = impulses / (4.1887798f * gp.radius3);
+    gp.sqrt_lambda_inv = 1.0f / __builtin_sqrtf (gp.lambda);
+    gp.N               = vk_v3 (0.0f, 0.0f, 1.0f);
+    gp.T               = vk_v3 (1.0f, 0.0f, 0.0f);
+    gp.B               = vk_v3 (0.0f, 1.0f, 0.0f);
+    gp.filter          = vk_m22 (1.0f, 0.0f, 0.0f, 1.0f);
+    return gp;
+}
+
+/// gabor_setup_filter (gabornoise.cpp:227-263): build the tangent frame from
+/// the footprint, then the texture-space filter matrix.  The CPU turns
+/// filtering off (and stops) when either the footprint is degenerate or the
+/// filter's determinant has underflowed.
+VK_NOISE_INLINE VKGabor
+vk_gabor_setup_filter (VKGabor gp, VKDual3 P)
+{
+    Vec3 dPds = vk_v3 (P.x.dx, P.y.dx, P.z.dx);
+    Vec3 dPdt = vk_v3 (P.x.dy, P.y.dy, P.z.dy);
+    Vec3 n    = vk_v3_cross (dPds, dPdt);
+    if (vk_v3_dot (n, n) < 1.0e-6f) {  // deriv shorter than 1/1000
+        gp.do_filter = 0;
+        return gp;
+    }
+    // make_orthonormals (gabornoise.h:208-220)
+    n = vk_v3_normalize (n);
+    Vec3 t;
+    if (__builtin_fabsf (n.x) < 0.9f)
+        t = vk_v3 (0.0f, n.z, -n.y);  // n cross (1,0,0)
+    else
+        t = vk_v3 (-n.z, 0.0f, n.x);  // n cross (0,1,0)
+    t           = vk_v3_normalize (t);
+    Vec3 b      = vk_v3_cross (n, t);
+
+    // Mtex_to_tan is cols(t, b, n), Mscreen_to_tex is cols(dPds, dPdt, 0), and
+    // only the upper-left 2x2 block of their product is used:
+    // M[i][j] = dPds[i] * t[j] + dPdt[i] * b[j]  (gabornoise.cpp:244-248).
+    float p00 = dPds.x * t.x + dPdt.x * b.x;
+    float p01 = dPds.x * t.y + dPdt.x * b.y;
+    float p10 = dPds.y * t.x + dPdt.y * b.x;
+    float p11 = dPds.y * t.y + dPdt.y * b.y;
+    VKMat22 M = vk_m22 (p00, p01, p10, p11);
+    // Sigma_f_scr is 0.5^2 * I, so the triple product is exact in its scale.
+    VKMat22 Sigma_f_scr = vk_m22 (0.25f, 0.0f, 0.0f, 0.25f);
+    VKMat22 Sigma_f_tan
+        = vk_m22_mul (vk_m22_mul (vk_m22 (p00, p10, p01, p11), Sigma_f_scr),
+                      M);
+
+    gp.N          = n;
+    gp.T          = t;
+    gp.B          = b;
+    gp.filter     = Sigma_f_tan;
+    gp.det_filter = vk_m22_det (Sigma_f_tan);
+    if (gp.det_filter < 1.0e-18f)
+        gp.do_filter = 0;  // tiny values would only be numerical noise
+    return gp;
+}
+
+/// gabor_kernel with VEC = Vec3 (gabornoise.h:111-120).
+VK_NOISE_INLINE VKDual
+vk_gabor_kernel3 (VKDual weight, Vec3 omega, VKDual phi, float a,
+                  VKDual3 x)
+{
+    VKDual g = vk_dual_exp (
+        vk_dual_mulf (vk_d3_dotd (x, x), -3.141592653589793f * (a * a)));
+    VKDual h = vk_dual_cos (
+        vk_dual_add (vk_dual_mulf (vk_d3_dotv (omega, x), 6.283185307179586f),
+                     phi));
+    return vk_dual_mul (vk_dual_mul (weight, g), h);
+}
+
+/// The four parameters of the filtered 2D kernel (Equation 10).
+struct VKGabor2 {
+    VKDual weight;
+    float a;
+    float omega_x, omega_y;
+    VKDual phi;
+};
+
+/// filter_gabor_kernel_2d (gabornoise.h:153-181): squeeze an impulse through
+/// the texture-space filter.  The Gaussian envelopes are symmetric, so only
+/// their 2x2 forms matter and the exponentials stay scalars.
+VK_NOISE_INLINE VKGabor2
+vk_gabor_filter2d (VKMat22 Sigma_f, VKDual w, float a, float mu_x, float mu_y,
+                   VKDual phi)
+{
+    float pi2         = 6.283185307179586f;  // float(M_TWO_PI)
+    VKMat22 Sigma_G   = vk_m22 (a * a / pi2, 0.0f, 0.0f, a * a / pi2);
+    float c_F         = 1.0f / (pi2 * __builtin_sqrtf (vk_m22_det (Sigma_f)));
+    VKMat22 Sigma_F   = vk_m22_muls (vk_m22_inv (Sigma_f), 0.025330296f);
+    VKMat22 Sigma_GF  = vk_m22_add (Sigma_G, Sigma_F);
+
+    // c_GF = c_F * c_G * (1/(2pi*sqrt(det))) * exp(-0.5 * mu^T * Sigma^-1 * mu)
+    VKMat22 GFi = vk_m22_inv (Sigma_GF);
+    VKVec2 gv   = vk_m22_mulv (GFi, vk_v2 (mu_x, mu_y));
+    float k     = c_F
+                 * (1.0f / (pi2 * __builtin_sqrtf (vk_m22_det (Sigma_GF))))
+                 * __builtin_expf (-0.5f * (gv.x * mu_x + gv.y * mu_y));
+
+    // Sigma_GF = (Sigma_F^-1 + Sigma_G^-1)^-1, mu_GF = Sigma_GF * Sigma_G^-1 *
+    // mu_G
+    VKMat22 Sigma_G_i   = vk_m22_inv (Sigma_G);
+    VKMat22 Sigma_GF2   = vk_m22_inv (
+        vk_m22_add (vk_m22_inv (Sigma_F), Sigma_G_i));
+    VKMat22 Sigma_GF_Gi = vk_m22_mul (Sigma_GF2, Sigma_G_i);
+    VKVec2 mv           = vk_m22_mulv (Sigma_GF_Gi, vk_v2 (mu_x, mu_y));
+
+    VKGabor2 r;
+    r.weight  = vk_dual_mulf (w, k);
+    r.a       = __builtin_sqrtf (
+        pi2 * __builtin_sqrtf (vk_m22_det (Sigma_GF2)));
+    r.omega_x = mv.x;
+    r.omega_y = mv.y;
+    r.phi     = phi;
+    return r;
+}
+
+/// gabor_kernel with VEC = Vec2.
+VK_NOISE_INLINE VKDual
+vk_gabor_kernel2 (VKDual weight, float ox, float oy, VKDual phi, float a,
+                  VKDual2 x)
+{
+    VKDual g = vk_dual_exp (
+        vk_dual_mulf (vk_d2_dotd (x, x), -3.141592653589793f * (a * a)));
+    VKDual h = vk_dual_cos (
+        vk_dual_add (vk_dual_mulf (vk_d2_dotv (ox, oy, x), 6.283185307179586f),
+                     phi));
+    return vk_dual_mul (vk_dual_mul (weight, g), h);
+}
+
+/// gabor_cell (gabornoise.cpp:119-190): every impulse of the cell whose
+/// corner is c_i.
+VK_NOISE_INLINE VKDual
+vk_gabor_cell (VKGabor gp, Vec3 c_i, VKDual3 x_c_i, int seed)
+{
+    // fast_rng (gabornoise.h:69-101): the cell's integer corner plus the
+    // channel seed, and the state is never allowed to be zero.
+    Vec3 p = c_i;
+    if (gp.periodic)
+        p = vk_v3 (vk_wrap1 (c_i.x, gp.period.x),
+                   vk_wrap1 (c_i.y, gp.period.y),
+                   vk_wrap1 (c_i.z, gp.period.z));
+    unsigned rs = vk_inthash4 ((unsigned)vk_ifloor (p.x),
+                               (unsigned)vk_ifloor (p.y),
+                               (unsigned)vk_ifloor (p.z), (unsigned)seed);
+    if (rs == 0u)
+        rs = 1u;
+
+    // rng.poisson(lambda * radius^3): draw until the running product of
+    // uniforms falls below exp(-mean).  The cap only exists so that a
+    // pathological mean cannot spin the device forever; the impulse counts
+    // NoiseParams allows never come close to it.
+    float mean = gp.lambda * gp.radius3;
+    float g    = __builtin_expf (-mean);
+    int n_imp  = 0;
+    rs *= 3039177861u;
+    float t = (float)rs / 4294967296.0f;
+    while (t > g && n_imp < 4096) {
+        ++n_imp;
+        rs *= 3039177861u;
+        t *= (float)rs / 4294967296.0f;
+    }
+
+    VKDual sum = vk_dual (0.0f, 0.0f, 0.0f);
+    for (int i = 0; i < n_imp; ++i) {
+        // One draw at a time, in the order the CPU pins down: z, then y,
+        // then x (gabornoise.cpp:128-135, whose comment spells out why).
+        rs *= 3039177861u;
+        float z_rng = (float)rs / 4294967296.0f;
+        rs *= 3039177861u;
+        float y_rng = (float)rs / 4294967296.0f;
+        rs *= 3039177861u;
+        float x_rng = (float)rs / 4294967296.0f;
+
+        // x_k_i = radius * (x_c_i - x_i_c)
+        VKDual3 x_k_i = vk_d3_mulf (
+            vk_d3 (vk_dual_subf (x_c_i.x, x_rng),
+                   vk_dual_subf (x_c_i.y, y_rng),
+                   vk_dual_subf (x_c_i.z, z_rng)),
+            gp.radius);
+
+        // gabor_sample (gabornoise.cpp:78-113)
+        Vec3 omega_i;
+        if (gp.anisotropic == 1) {
+            omega_i = gp.omega;
+        } else if (gp.anisotropic == 0) {
+            rs *= 3039177861u;
+            float omega_t = 6.283185307179586f * ((float)rs / 4294967296.0f);
+            rs *= 3039177861u;
+            float r           = (float)rs / 4294967296.0f;
+            // OIIO::lerp(-1, 1, r) is v0*(1-x) + v1*x, not 2*r - 1
+            float cos_omega_p = -1.0f * (1.0f - r) + 1.0f * r;
+            float sin_omega_p = __builtin_sqrtf (
+                vk_maxf (0.0f, 1.0f - cos_omega_p * cos_omega_p));
+            omega_i = vk_v3_normalize (
+                vk_v3 (__builtin_cosf (omega_t) * sin_omega_p,
+                       __builtin_sinf (omega_t) * sin_omega_p, cos_omega_p));
+        } else {
+            // hybrid: a cone around the requested orientation
+            float omega_r = __builtin_sqrtf (vk_v3_dot (gp.omega, gp.omega));
+            rs *= 3039177861u;
+            float omega_t = 6.283185307179586f * ((float)rs / 4294967296.0f);
+            omega_i = vk_v3 (omega_r * __builtin_cosf (omega_t),
+                             omega_r * __builtin_sinf (omega_t), 0.0f);
+        }
+        rs *= 3039177861u;
+        float phi_i = 6.283185307179586f * ((float)rs / 4294967296.0f);
+
+        // Radius test on the value only, as Vec3::length2 does.
+        float kx = x_k_i.x.val, ky = x_k_i.y.val, kz = x_k_i.z.val;
+        if (kx * kx + ky * ky + kz * kz >= gp.radius2)
+            continue;
+
+        if (!gp.do_filter) {
+            sum = vk_dual_add (
+                sum, vk_gabor_kernel3 (vk_dual (gp.weight, 0.0f, 0.0f),
+                                       omega_i, vk_dual (phi_i, 0.0f, 0.0f),
+                                       gp.a, x_k_i));
+            continue;
+        }
+
+        // multMatrix(Mtex_to_tan, v) is (dot(v,t), dot(v,b), dot(v,n)).
+        Vec3 omega_i_t = vk_v3 (vk_v3_dot (omega_i, gp.T),
+                                vk_v3_dot (omega_i, gp.B),
+                                vk_v3_dot (omega_i, gp.N));
+
+        // slice_gabor_kernel_3d (gabornoise.h:124-139): w_s = w *
+        // exp(-pi*a^2*d^2), phi_s = phi - 2pi*d*omega.z
+        VKDual d_i = vk_dual_neg (vk_d3_dotv (gp.N, x_k_i));
+        VKDual w_s = vk_dual_mulf (
+            vk_dual_exp (vk_dual_mulf (vk_dual_mul (d_i, d_i),
+                                       -3.141592653589793f * (gp.a * gp.a))),
+            gp.weight);
+        VKDual phi_s = vk_dual_addf (
+            vk_dual_neg (vk_dual_mulf (vk_dual_mulf (d_i, 6.283185307179586f),
+                                       omega_i_t.z)),
+            phi_i);
+
+        VKGabor2 f = vk_gabor_filter2d (gp.filter, w_s, gp.a, omega_i_t.x,
+                                        omega_i_t.y, phi_s);
+
+        // The 2D kernel runs on the xy of multMatrix(gp.local, x_k_i).
+        VKDual gk = vk_gabor_kernel2 (
+            f.weight, f.omega_x, f.omega_y, f.phi, f.a,
+            vk_d2 (vk_d3_dotv (gp.T, x_k_i), vk_d3_dotv (gp.B, x_k_i)));
+        if (!vk_finite (gk.val))
+            // Numeric failure of the filtered version: fall back on the
+            // unfiltered 3D kernel (gabornoise.cpp:178-183).
+            gk = vk_gabor_kernel3 (vk_dual (gp.weight, 0.0f, 0.0f), omega_i,
+                                   vk_dual (phi_i, 0.0f, 0.0f), gp.a,
+                                   x_k_i);
+        sum = vk_dual_add (sum, gk);
+    }
+
+    return sum;
+}
+
+/// gabor_grid (gabornoise.cpp:195-213): the 27 neighbouring cells.
+VK_NOISE_INLINE VKDual
+vk_gabor_grid (VKGabor gp, VKDual3 x_g, int seed)
+{
+    Vec3 floor_x_g = vk_v3 (__builtin_floorf (x_g.x.val),
+                            __builtin_floorf (x_g.y.val),
+                            __builtin_floorf (x_g.z.val));
+    VKDual3 x_c    = vk_d3 (vk_dual_subf (x_g.x, floor_x_g.x),
+                            vk_dual_subf (x_g.y, floor_x_g.y),
+                            vk_dual_subf (x_g.z, floor_x_g.z));
+    VKDual sum     = vk_dual (0.0f, 0.0f, 0.0f);
+    for (int k = -1; k <= 1; ++k)
+        for (int j = -1; j <= 1; ++j)
+            for (int i = -1; i <= 1; ++i) {
+                float fi = (float)i, fj = (float)j, fk = (float)k;
+                Vec3 c_i = vk_v3 (floor_x_g.x + fi, floor_x_g.y + fj,
+                                  floor_x_g.z + fk);
+                VKDual3 x_c_i = vk_d3 (vk_dual_subf (x_c.x, fi),
+                                       vk_dual_subf (x_c.y, fj),
+                                       vk_dual_subf (x_c.z, fk));
+                sum = vk_dual_add (sum,
+                                   vk_gabor_cell (gp, c_i, x_c_i, seed));
+            }
+    return vk_dual_mulf (sum, gp.sqrt_lambda_inv);
+}
+
+/// gabor3 (gabornoise.cpp:315-333): one channel of the Vec3 result.
+VK_NOISE_INLINE VKDual
+vk_gabor3 (VKDual3 P, GlobalFloatCPtr opt, int seed)
+{
+    VKGabor gp = vk_gabor_params (opt);
+    if (gp.do_filter)
+        gp = vk_gabor_setup_filter (gp, P);
+    // gabor_evaluate: x_g = x * radius_inv
+    VKDual r = vk_gabor_grid (gp, vk_d3_mulf (P, gp.radius_inv), seed);
+
+    // The empirical [-1,1] normalisation of :328-332.
+    float var   = 1.0f
+                  / (4.0f * 1.4142135f * (gp.a * gp.a * gp.a));  // sqrtf(2)
+    float scale = 1.0f / (3.0f * __builtin_sqrtf (var));
+    scale *= 0.5f;
+    return vk_dual_mulf (r, scale);
+}
+
+/// The value-only 2D kernels behind `noise(name, s, t)`.
+VK_NOISE_INLINE float
+vk_noise_v (float x, float y, int ch, int kind)
+{
+    if (kind == 2)  // cell
+        return vk_noise_cell2 (x, y, ch);
+    if (kind == 3)  // simplex
+        return vk_noise_simplex2 (x, y, ch);
+    if (kind == 4)  // usimplex
+        return 0.5f * (vk_noise_simplex2 (x, y, ch) + 1.0f);
+    if (kind == 1)  // signed perlin
+        return vk_noise_perlin2 (x, y, ch);
+    return 0.5f * (vk_noise_perlin2 (x, y, ch) + 1.0f);  // uperlin
+}
+
+
+/// `osl_init_noise_options` (opnoise.cpp:890-894): `new (opt) NoiseParams`.
+/// The device has no heap here -- the block is already sized in the shader's
+/// parameter data -- so this writes the defaults NoiseParams' constructor
+/// would (oslexec_pvt.h:2640-2655): isotropic, filtering on, direction
+/// (1,0,0), bandwidth 1, impulses 16.
+void
+osl_init_noise_options (GlobalPtr /*sg*/, GlobalPtr opt)
+{
+    GlobalIntPtr oi   = (GlobalIntPtr)opt;
+    GlobalFloatPtr of = (GlobalFloatPtr)opt;
+    oi[0]             = 0;     // anisotropic
+    oi[1]             = 1;     // do_filter
+    of[2]             = 1.0f;  // direction
+    of[3]             = 0.0f;
+    of[4]             = 0.0f;
+    of[5]             = 1.0f;   // bandwidth
+    of[6]             = 16.0f;  // impulses
+}
+
+
+/// `osl_bind_interpolated_param` (shadingsys.cpp:5161-5196): before using a
+/// parameter declared `[[int lockgeom=0]]` the shader asks the renderer for
+/// userdata, and keeps the constant it was compiled with unless there is
+/// some.  This renderer supplies none, so report the "looked and did not find"
+/// state (1) and answer 0 -- the same thing the CPU does when get_userdata()
+/// fails.  The value already sitting in symbol_data is the shader's own
+/// constant, which is what the noise type ends up being.
+int
+osl_bind_interpolated_param (GlobalPtr /*sg*/, unsigned long long /*name*/,
+                             long long /*type*/, int /*userdata_has_derivs*/,
+                             GlobalPtr /*userdata_data*/,
+                             int /*symbol_has_derivs*/,
+                             GlobalPtr /*symbol_data*/,
+                             int /*symbol_data_size*/,
+                             GlobalPtr userdata_initialized,
+                             int /*userdata_index*/)
+{
+    if (!userdata_initialized)
+        return 0;
+    GlobalPtr status = userdata_initialized;
+    if (*status == 0)
+        *status = 1;  // 1 = not found
+    return (*status == 2) ? 1 : 0;
+}
+
+
+/// Which 2D kernel a noise name selects: 0 unsigned perlin, 1 signed perlin,
+/// 2 cell, 3 simplex, 4 unsigned simplex, 5 gabor, -1 unrecognised (null,
+/// hash and the names the CPU maps to a zero, which all read as zero here).
+/// The hashes are `strhash` of the names `opnoise.cpp:700-800` compares
+/// against (`simplex` == `simplexnoise`, `noise` == `uperlin`, ...).
+VK_NOISE_INLINE int
+vk_noise_kind (unsigned long long name)
+{
+    if (name == 16061440566735412957ull || name == 11328006473832741342ull)
+        return 0;  // "noise", "uperlin"
+    if (name == 5301880019688577562ull || name == 2262213517241868478ull)
+        return 1;  // "perlin", "snoise"
+    if (name == 1661682171318641161ull)
+        return 2;  // "cell"
+    if (name == 1253804031078801341ull || name == 4607547723164198731ull)
+        return 3;  // "simplex", "simplexnoise"
+    if (name == 13455892891024548913ull || name == 16594704243729992762ull)
+        return 4;  // "usimplex", "usimplexnoise"
+    if (name == 9125682240650748301ull)
+        return 5;  // "gabor"
+    return -1;
+}
+
+
+/// `noise(name, s, t)` with a name that is a runtime string: one entry point
+/// for every type at once (opnoise.cpp's GenericNoise, dual form).  `r` is a
+/// Dual2<Vec3> -- value, dx, dy, nine floats -- and `x`/`y` are Dual2<float>.
+/// Only gabor carries derivatives through; the rest are the value-only 2D
+/// kernels above, with zeroed derivative slots, since those are what the
+/// shader asks for when the noise result says nothing about the surface.
+void
+osl_genericnoise_dvdfdf (unsigned long long name, GlobalPtr r_, GlobalPtr x_,
+                         GlobalPtr y_, GlobalPtr /*sg*/, GlobalPtr opt_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr y = (const GlobalFloatCPtr)y_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+
+    int kind = vk_noise_kind (name);
+
+    if (kind == 5) {
+        // gabor3(make_Vec3(s, t), opt): the z coordinate is a constant zero,
+        // so its derivatives start at zero too (gabornoise.cpp:307-312).
+        VKDual3 P = vk_d3 (vk_dual (x[0], x[1], x[2]),
+                           vk_dual (y[0], y[1], y[2]),
+                           vk_dual (0.0f, 0.0f, 0.0f));
+        const GlobalFloatCPtr opt = (const GlobalFloatCPtr)opt_;
+        for (int c = 0; c < 3; ++c) {
+            VKDual v = vk_gabor3 (P, opt, c);
+            r[c]     = v.val;
+            r[3 + c] = v.dx;
+            r[6 + c] = v.dy;
+        }
+        return;
+    }
+
+    for (int c = 0; c < 3; ++c) {
+        r[c]     = kind < 0 ? 0.0f : vk_noise_v (x[0], y[0], c, kind);
+        r[3 + c] = 0.0f;
+        r[6 + c] = 0.0f;
+    }
+}
+
+
+/// `noise(name, s, t)` returning a *float*: the block above with a Dual2<float>
+/// result.  `gabor` here is `gabor(x, y, opt)` -- `gabor_evaluate(gp, P)` with
+/// channel 0 (gabornoise.cpp:294-300), i.e. the red channel of `gabor3` -- and
+/// every other type is the scalar channel 0 kernel.
+void
+osl_genericnoise_dfdfdf (unsigned long long name, GlobalPtr r_, GlobalPtr x_,
+                         GlobalPtr y_, GlobalPtr /*sg*/, GlobalPtr opt_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr y = (const GlobalFloatCPtr)y_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+
+    int kind = vk_noise_kind (name);
+
+    if (kind == 5) {
+        VKDual3 P = vk_d3 (vk_dual (x[0], x[1], x[2]),
+                           vk_dual (y[0], y[1], y[2]),
+                           vk_dual (0.0f, 0.0f, 0.0f));
+        VKDual v  = vk_gabor3 (P, (const GlobalFloatCPtr)opt_, 0);
+        r[0]      = v.val;
+        r[1]      = v.dx;
+        r[2]      = v.dy;
+        return;
+    }
+
+    r[0] = kind < 0 ? 0.0f : vk_noise_v (x[0], y[0], 0, kind);
+    r[1] = 0.0f;
+    r[2] = 0.0f;
+}
+
+
+/// `osl_gabornoise_dfdfdf`: the shader compiler emits the gabor op itself (not
+/// the generic one) when the noise name is the literal "gabor", and gabor is
+/// the one type that always ships duals -- so the value is the same channel 0
+/// `gabor(x, y, opt)` (opnoise.cpp:484-506), with the dual carried through.
+void
+osl_gabornoise_dfdfdf (unsigned long long /*name*/, GlobalPtr r_, GlobalPtr x_,
+                       GlobalPtr y_, GlobalPtr /*sg*/, GlobalPtr opt_)
+{
+    const GlobalFloatCPtr x = (const GlobalFloatCPtr)x_;
+    const GlobalFloatCPtr y = (const GlobalFloatCPtr)y_;
+    GlobalFloatPtr r        = (GlobalFloatPtr)r_;
+
+    VKDual3 P = vk_d3 (vk_dual (x[0], x[1], x[2]),
+                       vk_dual (y[0], y[1], y[2]),
+                       vk_dual (0.0f, 0.0f, 0.0f));
+    VKDual v  = vk_gabor3 (P, (const GlobalFloatCPtr)opt_, 0);
+    r[0]      = v.val;
+    r[1]      = v.dx;
+    r[2]      = v.dy;
 }
 
 }  // extern "C"

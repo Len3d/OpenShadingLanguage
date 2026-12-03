@@ -41,11 +41,12 @@
 // to storage, is what the compiled layer code assumes: the group IR contains
 // `store ptr %closure, ptr %sg_plus_288`, and 288 is the offset of `Ci`.
 //
-// `groupdata` / `userdata` / `output` are all passed as NULL, again matching
-// the OptiX flavor.  For the render-uv groups the optimizer already proves
-// those arguments dead (`nocapture readnone` in the emitted signature), so
-// there is nothing to point them at; a group that really reads groupdata will
-// need a real block here later.
+// `userdata` / `output` are passed as NULL, matching the OptiX flavor: the
+// optimizer proves both dead (`nocapture readnone`) for every group in this
+// backend, so there is nothing to point them at.  `groupdata` is *not* null --
+// it is the `groupdata` block at the tail of each invocation's ShadeBlock, see
+// `kGroupDataOffset` -- and `interactive` is the group's arena parked in the
+// frame buffer (see `FrameParams::iparam_offset`).
 
 namespace osl_vk_abi {
 
@@ -536,6 +537,37 @@ struct FrameParams {
     /// textured surfaces rendered as "no shading at all").  The kernel reads
     /// this field instead of a constant so the two sides cannot drift again.
     long long tex_table_offset;
+    /// Interactive (re)parameter block, one arena per material.
+    ///
+    /// OSL keeps `[[ int interactive=1 ]]` parameters out of the layer's own
+    /// parameter block and in a per-group arena
+    /// (`ShaderGroup::m_interactive_arena`, filled by runtimeoptimize.cpp:3288
+    /// from the instance values and rewritten in place by ReParameter), and the
+    /// layer code reads them through the *sixth* argument of the group entry
+    /// point (`BackendLLVM::getLLVMSymbolBase`, backendllvm.cpp:237-244:
+    /// `offset_ptr(interactive_params_ptr, offset)`).
+    ///
+    /// The module builder used to hand that argument `null` on the strength of
+    /// "the optimizer proved it dead" -- which holds only for shaders without
+    /// an interactive symbol.  With one, the group entry does read it (and a
+    /// reparameterised value has to come from there, by definition), so a null
+    /// pointer turned the load into an out-of-bounds read of the frame header:
+    /// `vkQueueSubmit` came back with -4 (VK_ERROR_DEVICE_LOST) on
+    /// testoptix-reparam before the frame even finished.
+    ///
+    /// `iparam_offset` is the byte offset of `num_materials` blocks of
+    /// `iparam_stride` bytes, one block per dispatch id, each holding that
+    /// group's arena zero-padded to the stride; 0 means "no interactive
+    /// parameters in this scene" and the dispatcher keeps passing null.
+    long long iparam_offset;
+    int iparam_stride;
+    int pad_iparam;
+    /// Albedo visualization: testrender's `-albedo SCALE` (testrender.cpp:184)
+    /// makes the CPU stop at the first shaded surface and write
+    /// `path_weight * bsdf.get_albedo(-I) * SCALE` instead of continuing the
+    /// path (simpleraytracer.cpp:1130-1137).  0 keeps ordinary path tracing.
+    float show_albedo_scale;
+    float pad_albedo[3];
 };
 
 /// Where FrameParams sits: the first bytes of the buffer, so the kernel can

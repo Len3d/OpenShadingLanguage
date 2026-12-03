@@ -2207,6 +2207,31 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     size_t wf_mat_count     = take(nmat * sizeof(int));
     size_t wf_dispatch_args = take(nmat * 3 * sizeof(unsigned));
     size_t arena_off = take(npix * (size_t)kShadeBlockStride);
+    /// The interactive-parameter blocks (`iparam_offset` in vulkan_types.h):
+    /// one per material, each holding that group's arena zero-padded to a
+    /// 16-aligned stride.  OSL keeps `[[ int interactive=1 ]]` values in a
+    /// per-group arena, and the module dispatcher now hands the group entry
+    /// point a block *inside this buffer* instead of null.  A scene without an
+    /// interactive parameter pays nothing: the stride stays 0 and the
+    /// dispatcher keeps the old null argument.
+    std::vector<int> iparam_size(nmat, 0);
+    int iparam_widest = 0;
+    for (size_t i = 0; i < m_shaders.size(); ++i) {
+        const int d = (i < m_vk_dispatch_id.size()) ? m_vk_dispatch_id[i] : -1;
+        if (d < 0 || (size_t)d >= nmat || !m_shaders[i].surf)
+            continue;
+        int sz = 0;
+        if (shadingsys->getattribute(m_shaders[i].surf.get(),
+                                     "interactive_params_size", TypeDesc::INT,
+                                     &sz)
+            && sz > 0) {
+            iparam_size[d] = sz;
+            iparam_widest  = std::max(iparam_widest, sz);
+        }
+    }
+    const size_t iparam_stride
+        = iparam_widest ? (((size_t)iparam_widest + 15) & ~(size_t)15) : 0;
+    size_t iparam_off = iparam_stride ? take((size_t)nmat * iparam_stride) : 0;
     /// The background importance table (Background::prepare), uploaded so the
     /// device's *indirect* rays can evaluate the background the way the CPU
     /// does: table lookup plus the MIS weight against the bsdf pdf.  Evaluating
@@ -2413,6 +2438,12 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fp.out_offset        = (long long)out_off;
     fp.arena_offset      = (long long)arena_off;
     fp.arena_stride      = (long long)kShadeBlockStride;
+    fp.iparam_offset     = (long long)iparam_off;
+    fp.iparam_stride     = (int)iparam_stride;
+    // `-albedo SCALE` is the same switch on both paths: the device kernel sums
+    // the composite BSDF's cached albedos and stops the path
+    // (vulkan_render.cpp, the `show_albedo_scale` branch in wave_shade_body).
+    fp.show_albedo_scale = show_albedo_scale;
     fp.wf_org_x          = (long long)wf_org_x;
     fp.wf_org_y          = (long long)wf_org_y;
     fp.wf_org_z          = (long long)wf_org_z;
@@ -2576,6 +2607,39 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 scene.shaderids.size() * sizeof(int))
         || !put(area_off, tri_area.data(), tri_area.size() * sizeof(float)))
         return false;
+
+    if (iparam_off && iparam_stride) {
+        // Fill each material's block from that group's *host* arena
+        // (`interactive_params`).  The device copies RendererServices hands out
+        // belong to the OptiX flavor; here the block already lives in the frame
+        // buffer, which is the only memory the kernel can reach by a GEP off
+        // its argument.
+        std::vector<unsigned char> blob((size_t)nmat * iparam_stride, 0);
+        int ncopied = 0;
+        for (size_t i = 0; i < m_shaders.size(); ++i) {
+            const int d
+                = (i < m_vk_dispatch_id.size()) ? m_vk_dispatch_id[i] : -1;
+            if (d < 0 || (size_t)d >= nmat || !m_shaders[i].surf
+                || iparam_size[d] <= 0)
+                continue;
+            void* host = nullptr;
+            if (!shadingsys->getattribute(m_shaders[i].surf.get(),
+                                          "interactive_params", TypeDesc::PTR,
+                                          &host)
+                || !host)
+                continue;
+            memcpy(blob.data() + (size_t)d * iparam_stride, host,
+                   (size_t)iparam_size[d]);
+            ++ncopied;
+        }
+        if (!put(iparam_off, blob.data(), blob.size()))
+            return false;
+        if (getenv("OSL_VULKAN_PROBE_NEE"))
+            fprintf(stderr,
+                    "[vulkan] interactive params: %d material(s), %zu B block "
+                    "(offset %zu, stride %zu)\n",
+                    ncopied, blob.size(), iparam_off, iparam_stride);
+    }
 
     if (bg_res) {
         // Table statistics, for chasing a firefly: `values` is radiance/pdf, so
