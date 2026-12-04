@@ -20,8 +20,10 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Linker/Linker.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
 
 #include <map>
 #include <set>
@@ -1094,6 +1096,218 @@ static void widen_i1_memory (llvm::Module& M)
     }
 }
 
+// ---------------------------------------------------------------------------
+// LLVM-flavored Vulkan SPIR-V: shape repair.
+//
+// clspv is a front end of its own: it takes the byte-addressed, untyped-pointer
+// IR OSL emits and turns it into Vulkan SPIR-V with its own pointer lowering.
+// LLVM's SPIR-V backend is a *code generator*: whatever is in the module lands
+// in the binary, so the module has to already look like something a Vulkan
+// compiler would have produced.  Three shapes in this IR do not:
+//
+//  1. `getelementptr inbounds` -- the backend lowers it to
+//     `OpInBoundsPtrAccessChain`, which only the OpenCL `Addresses` capability
+//     allows.  Dropping the flag makes it `OpPtrAccessChain`, which
+//     `VariablePointersStorageBuffer` covers.
+//  2. `getelementptr i8, %p, %off` -- byte pointer arithmetic whose base is a
+//     `ptr<uchar>`.  `OpPtrAccessChain` requires a base type decorated with
+//     `ArrayStride`, and a bare uchar has none.  Indexing through a byte array
+//     (`getelementptr [1 x i8], %arr, 0, %off`) keeps the base a pointer *to an
+//     array with stride 1*, which is exactly what the validator asks for.
+//  3. clang's SPIR-V ABI intrinsics for aggregate constants -- e.g. the Sobol
+//     table and the layer-group name string.  `llvm.spv.const.composite`
+//     carrying an aggregate feeds `llvm.spv.track.constant`, whose metadata
+//     holds the real constant; the backend's intrinsic pass only knows the
+//     placeholder *it* created, so it dies with "Unknown composite intrinsic
+//     type".  The value in the metadata is the global's initializer, so write it
+//     into the global and drop the chain.
+//
+// On top of that the CFG has to be reducible enough for the structurizer:
+// without a `simplifycfg` pass the whole-module `llc` run aborts inside
+// `structurize SPIRV` on `intersect_scene` ("No valid candidate in the queue").
+// ---------------------------------------------------------------------------
+
+/// True when the LLVM-flavored emitter is selected (same switch the renderer
+/// uses; declared in vulkan_spirv_llvm.h, duplicated here to keep legalize free
+/// of that header's target-machine dependency).
+static bool llvm_spirv_shape_enabled()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char* e = getenv("OSL_VULKAN_LLVM_SPIRV");
+        cached        = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+/// Drop every `inbounds` flag: they select the OpenCL-only encoding.
+static int strip_inbounds (llvm::Module& M)
+{
+    int n = 0;
+    for (auto& F : M)
+        for (auto& BB : F)
+            for (auto& I : BB)
+                if (auto* G = llvm::dyn_cast<llvm::GetElementPtrInst>(&I))
+                    if (G->isInBounds()) {
+                        G->setIsInBounds(false);
+                        ++n;
+                    }
+    return n;
+}
+
+/// Rewrite `getelementptr i8, %base, %idx` as
+/// `getelementptr [1 x i8], bitcast(%base), 0, %idx`.
+static int normalize_byte_geps (llvm::Module& M)
+{
+    using namespace llvm;
+    Type* i8        = Type::getInt8Ty(M.getContext());
+    ArrayType* barr = ArrayType::get(i8, 1);
+
+    std::vector<GetElementPtrInst*> todo;
+    for (auto& F : M)
+        for (auto& BB : F)
+            for (auto& I : BB)
+                if (auto* G = dyn_cast<GetElementPtrInst>(&I))
+                    if (G->getSourceElementType()->isIntegerTy(8)
+                        && G->getNumIndices() == 1
+                        && G->getType()->isPointerTy())
+                        todo.push_back(G);
+
+    int n = 0;
+    for (auto* G : todo) {
+        IRBuilder<> B(G);
+        Value* base = G->getPointerOperand();
+        Value* idx  = G->getOperand(1);
+        PointerType* PT = cast<PointerType>(base->getType());
+        PointerType* arrp = PointerType::get(M.getContext(),
+                                             PT->getAddressSpace());
+        Value* arr = (base->getType() == arrp) ? base
+                                               : B.CreateBitCast(base, arrp);
+        Value* NG = B.CreateInBoundsGEP(barr, arr,
+                                        {B.getInt64(0), idx}, G->getName());
+        G->replaceAllUsesWith(NG);
+        cast<GetElementPtrInst>(NG)->setIsInBounds(false);
+        G->eraseFromParent();
+        ++n;
+    }
+    return n;
+}
+
+/// Replace clang's aggregate-constant placeholder chain with the constant it
+/// describes, and drop the calls that only existed to describe it.
+static int fold_clang_aggregate_initials (llvm::Module& M)
+{
+    using namespace llvm;
+
+    std::vector<std::pair<GlobalVariable*, Constant*>> sets;
+    std::vector<Instruction*> dead;
+
+    for (auto& F : M)
+        for (auto& BB : F)
+            for (auto& I : BB) {
+                auto* CI = dyn_cast<CallInst>(&I);
+                if (!CI)
+                    continue;
+                auto* Callee = CI->getCalledFunction();
+                if (!Callee
+                    || !StringRef(Callee->getName()).starts_with(
+                        "llvm.spv.init.global"))
+                    continue;
+
+                Value* V         = CI->getArgOperand(1);
+                Constant* C      = nullptr;
+                if (auto* TC = dyn_cast<CallInst>(V))
+                    if (auto* TCal = TC->getCalledFunction())
+                        if (StringRef(TCal->getName()).starts_with(
+                                "llvm.spv.track.constant")
+                            && TC->arg_size() >= 2)
+                            if (auto* MDO = dyn_cast<MetadataAsValue>(
+                                    TC->getArgOperand(1)))
+                                if (auto* CAM = dyn_cast<ConstantAsMetadata>(
+                                        MDO->getMetadata()))
+                                    C = CAM->getValue();
+                if (!C)
+                    continue;
+                auto* GV = dyn_cast<GlobalVariable>(
+                    CI->getArgOperand(0)->stripPointerCasts());
+                if (!GV || GV->isDeclaration()
+                    || GV->getValueType() != C->getType())
+                    continue;
+                // Only the zero-filled placeholders are ours to fill in: a
+                // global that already carries data is not what clang described.
+                auto* Init = dyn_cast_or_null<ConstantAggregateZero>(
+                    GV->getInitializer());
+                if (!Init && GV->hasInitializer())
+                    continue;
+
+                sets.emplace_back(GV, C);
+                dead.push_back(CI);
+                if (auto* TC = dyn_cast<Instruction>(V))
+                    dead.push_back(TC);
+            }
+
+    for (auto& S : sets) {
+        if (!S.first->hasInitializer()
+            || isa<ConstantAggregateZero>(S.first->getInitializer()))
+            S.first->setInitializer(S.second);
+    }
+
+    int n = 0;
+    for (auto* I : dead) {
+        if (I->getParent())
+            I->eraseFromParent();
+        ++n;
+    }
+    // Anything left holding the placeholder (assign.type calls) is dead now.
+    for (auto& F : M)
+        for (auto& BB : F) {
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (auto it = BB.begin(); it != BB.end();) {
+                    Instruction* I = &*it++;
+                    auto* CI       = dyn_cast<CallInst>(I);
+                    if (!CI || !CI->use_empty())
+                        continue;
+                    auto* Callee = CI->getCalledFunction();
+                    if (!Callee)
+                        continue;
+                    StringRef nm = Callee->getName();
+                    if (nm.starts_with("llvm.spv.assign.type")
+                        || nm.starts_with("llvm.spv.assign.ptr.type")
+                        || nm.starts_with("llvm.spv.const.composite")
+                        || nm.starts_with("llvm.spv.track.constant")) {
+                        I->eraseFromParent();
+                        changed = true;
+                        ++n;
+                    }
+                }
+            }
+        }
+    return n;
+}
+
+/// Run `simplifycfg` so the CFG is reducible enough for the structurizer.
+static void run_simplify_cfg (llvm::Module& M)
+{
+    llvm::PassBuilder pb(M.getContext(), nullptr, llvm::PipelineTuningOptions());
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+    llvm::FunctionPassManager fpm;
+    fpm.addPass(llvm::SimplifyCFGPass());
+    for (auto& F : M)
+        if (!F.isDeclaration())
+            fpm.run(F, fam);
+}
+
 void vulkan_set_module_target (llvm::Module& M)
 {
     // A module from the CPU JIT has no target information at all; clspv
@@ -1121,6 +1335,22 @@ bool vulkan_legalize_module (llvm::Module& M, std::string& out_log)
         return false;
     }
     widen_i1_memory(M);
+
+    // With clspv as the emitter this stage is pointless: clspv performs its own
+    // Vulkan shaping.  LLVM's SPIR-V backend does not, so the module is put into
+    // the shape it will accept (see the comment block above strip_inbounds).
+    if (llvm_spirv_shape_enabled()) {
+        int inb = strip_inbounds(M);
+        int gep = normalize_byte_geps(M);
+        int ini = fold_clang_aggregate_initials(M);
+        run_simplify_cfg(M);
+        if (getenv("OSL_VULKAN_LLVM_SPIRV_TRACE"))
+            fprintf(stderr,
+                    "[legalize-llvm] inbounds dropped=%d byte-geps=%d "
+                    "aggregate-inits=%d\n",
+                    inb, gep, ini);
+    }
+
     out_log = log;
     return true;
 }
