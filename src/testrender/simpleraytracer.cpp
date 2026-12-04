@@ -49,6 +49,7 @@ namespace pugi = OIIO::pugi;
 #    include "vulkan_shading.h"
 #    include "vulkan_types.h"
 #    include "vulkan_module.h"
+#    include "vulkan_spirv_llvm.h"
 #    include "clspv_util.h"
 #    include <OpenImageIO/imagebuf.h>
 #    include <OpenImageIO/imagebufalgo.h>
@@ -1445,11 +1446,27 @@ SimpleRaytracer::init_vulkan_shading()
         }
     }
     std::vector<uint32_t> spirv;
-    if (!OSL::pvt::clspv_compile(mod_ir,
-                                 "-x ir --arch=spirv64 --spv-version=1.4",
-                                 spirv, log)) {
-        fprintf(stderr, "[vulkan] clspv failed: %s\n", log.c_str());
-        vulkan_report_failure("clspv failed", log.c_str());
+    // OSL_VULKAN_LLVM_SPIRV=1 routes the same module text through LLVM's own
+    // SPIR-V backend (Vulkan flavor) instead of clspv.  See
+    // src/liboslexec/vulkan_spirv_llvm.cpp for what the flavor needs; the
+    // default stays clspv because the arena ABI still stores pointers.
+    bool spirv_ok = false;
+    if (OSL::pvt::vulkan_llvm_spirv_enabled()) {
+        OSL::pvt::VulkanAddressSpaceStats st
+            = OSL::pvt::vulkan_address_space_stats(mod_ir);
+        fprintf(stderr,
+                "[vulkan] LLVM SPIR-V backend: %d kernel(s) of %d function(s), "
+                "pointers: %d global, %d generic, %d function\n",
+                st.kernels, st.functions, st.global, st.generic, st.function);
+        spirv_ok = OSL::pvt::vulkan_compile_ir_via_llvm(mod_ir, spirv, log);
+    } else {
+        spirv_ok = OSL::pvt::clspv_compile(mod_ir,
+                                           "-x ir --arch=spirv64 --spv-version=1.4",
+                                           spirv, log);
+    }
+    if (!spirv_ok) {
+        fprintf(stderr, "[vulkan] SPIR-V codegen failed: %s\n", log.c_str());
+        vulkan_report_failure("SPIR-V codegen failed", log.c_str());
         return;
     }
     fprintf(stderr, "[vulkan] SPIR-V: %zu words\n", spirv.size());

@@ -751,7 +751,25 @@ if (MSVC)
     target_link_libraries (${local_lib} PRIVATE "Version.lib")
 endif()
 
-target_sources (${local_lib} PRIVATE vulkan_legalize.cpp vulkan_abi_check.cpp vulkan_module.cpp)
+target_sources (${local_lib} PRIVATE vulkan_legalize.cpp vulkan_abi_check.cpp vulkan_module.cpp
+                vulkan_spirv_llvm.cpp)
+
+# Emitter for LLVM's own SPIR-V backend (Vulkan flavor).  No clspv dependency:
+# it is compiled whenever the Vulkan backend is, so the renderer can switch
+# emitters at run time with OSL_VULKAN_LLVM_SPIRV=1.
+if (VULKAN_SHADEOPS_CLANG)
+    add_executable (vulkan_llvm_test vulkan_llvm_test.cpp vulkan_spirv_llvm.cpp)
+    target_include_directories (vulkan_llvm_test PRIVATE
+                                "${CMAKE_CURRENT_SOURCE_DIR}"
+                                "${CMAKE_SOURCE_DIR}/src/include"
+                                ${OpenImageIO_INCLUDES})
+    target_link_libraries (vulkan_llvm_test PRIVATE
+                             ${LLVM_LIBRARIES}
+                             # LLVM 24's Support library imports these directly.
+                             ntdll
+                             OpenImageIO::OpenImageIO ${CMAKE_DL_LIBS})
+    set_target_properties (vulkan_llvm_test PROPERTIES FOLDER "Unit Tests")
+endif ()
 
 target_link_libraries (${local_lib}
     PUBLIC
