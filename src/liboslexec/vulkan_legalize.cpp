@@ -42,6 +42,8 @@
 #include <string>
 #include <utility>
 
+#include "clspv_util.h"
+
 #include <llvm/ADT/PostOrderIterator.h>
 #include <vector>
 
@@ -54,11 +56,23 @@ OSL_NAMESPACE_BEGIN
 
 namespace pvt {
 
+/// Declared at namespace scope, not inside the anonymous namespace below: the
+/// definition further down is a file-scope `static`, and a second declaration
+/// in the unnamed namespace would make every call ambiguous.
+static bool llvm_spirv_shape_enabled();
+
 namespace {
 
 std::set<std::string> g_rewritten_opcodes;
 std::set<std::string> g_dropped;
 std::vector<std::string> g_notes;
+
+/// `VAR=1` reads as on, `VAR=0` and an unset variable as off.
+static bool env_flag (const char* var)
+{
+    const char* v = getenv(var);
+    return v && v[0] && atoi(v) != 0;
+}
 
 // Data layout that clspv uses for spirv64 (taken from an LLVM module that
 // clang produced for this target).  Modules coming from the CPU JIT carry no
@@ -144,8 +158,7 @@ private:
 static unsigned device_pointer_as ()
 {
     static const unsigned AS = []() {
-        const char* e = getenv("OSL_VULKAN_LLVM_SPIRV");
-        if (!(e && e[0] && e[0] != '0'))
+        if (!llvm_spirv_shape_enabled())
             return 1u;  // clspv: cross-workgroup until it infers otherwise
         const char* a = getenv("OSL_VULKAN_LLVM_SPIRV_LOGICAL");
         return (a && a[0] && a[0] != '0') ? 11u : 14u;
@@ -981,8 +994,7 @@ llvm::Value* Retyper::recreate(llvm::Instruction& I, llvm::IRBuilder<>& B,
         SyncScope::ID SS = AR.getSyncScopeID();
         AtomicOrdering Order = AR.getOrdering();
         {
-            const char* e = getenv("OSL_VULKAN_LLVM_SPIRV");
-            if (e && e[0] && e[0] != '0') {
+            if (llvm_spirv_shape_enabled()) {
                 // The backend turns LLVM's default (system) scope into the
                 // SPIR-V `CrossDevice` scope, which Vulkan does not have.
                 // `device` is the widest scope Vulkan allows, and it is what
@@ -1362,14 +1374,15 @@ static void widen_i1_memory (llvm::Module& M)
 // ---------------------------------------------------------------------------
 
 /// True when the LLVM-flavored emitter is selected (same switch the renderer
-/// uses; declared in vulkan_spirv_llvm.h, duplicated here to keep legalize free
-/// of that header's target-machine dependency).
+/// uses; duplicated here to keep legalize free of that header's target-machine
+/// dependency).  A build without clspv always shapes the module for LLVM: there
+/// is no other emitter to hand it to.
 static bool llvm_spirv_shape_enabled()
 {
     static int cached = -1;
     if (cached < 0) {
         const char* e = getenv("OSL_VULKAN_LLVM_SPIRV");
-        cached        = (e && e[0] && e[0] != '0') ? 1 : 0;
+        cached        = ((e && e[0] && e[0] != '0') || !clspv_available()) ? 1 : 0;
     }
     return cached != 0;
 }
@@ -3494,8 +3507,9 @@ static void apply_llvm_vulkan_shape (llvm::Module& M, const char* when,
         // GEPs over aggregate types; the Intel driver aborts on an access chain
         // over one, so they are folded into byte GEPs last.
         agggeps  = scalarize_aggregate_geps(M, aggeskip);
-        if (getenv("OSL_VULKAN_LLVM_FLATTEN_CFG")
-            && atoi(getenv("OSL_VULKAN_LLVM_FLATTEN_CFG")) != 0)
+        if (!env_flag("OSL_VULKAN_LLVM_NO_FLATTEN_CFG")
+            && (llvm_spirv_shape_enabled()
+                || env_flag("OSL_VULKAN_LLVM_FLATTEN_CFG")))
             flat = flatten_to_dispatcher(M);
         int lower_over = 0, lower_skip = 0;
         // Off by default: routing the demoted objects through `wf_scratch` is
@@ -3569,10 +3583,13 @@ bool vulkan_legalize_final_device_module (llvm::Module& M, std::string& out_log)
     // every Function-class pointer (each `alloca` becomes an arena
     // allocation).  That is the shape SPIR-V's function-call rule wants: a
     // Function-class pointer may only be passed to a call as a memory object
-    // declaration, and clang's byte-pointer ABI bitcasts it first.  It is
-    // opt-in because the retyper was written for a group's IR and still meets
-    // instructions only the runtime brings.
-    if (getenv("OSL_VULKAN_LLVM_RETYPE_DEVICE")) {
+    // declaration, and clang's byte-pointer ABI bitcasts it first.  It is part
+    // of shaping for this emitter, so it follows llvm_spirv_shape_enabled();
+    // OSL_VULKAN_LLVM_NO_RETYPE_DEVICE=1 turns it off to bisect this step
+    // alone.
+    if (!env_flag("OSL_VULKAN_LLVM_NO_RETYPE_DEVICE")
+        && (llvm_spirv_shape_enabled()
+            || env_flag("OSL_VULKAN_LLVM_RETYPE_DEVICE"))) {
         ensure_arena_global(M);
         // The arena is reached through its device address from here on (see
         // `physical_arena_base`); the descriptor variable itself goes away.

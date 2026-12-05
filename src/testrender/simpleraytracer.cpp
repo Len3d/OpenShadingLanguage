@@ -1479,9 +1479,10 @@ SimpleRaytracer::init_vulkan_shading()
     }
     // OSL_VULKAN_LLVM_SPIRV=1 routes the same module text through LLVM's own
     // SPIR-V backend (Vulkan flavor) instead of clspv.  See
-    // src/liboslexec/vulkan_spirv_llvm.cpp for what the flavor needs; the
-    // default stays clspv because the arena ABI still stores pointers.
-    if (spirv.empty() && OSL::pvt::vulkan_llvm_spirv_enabled()) {
+    // src/liboslexec/vulkan_spirv_llvm.cpp for what the flavor needs; a build
+    // without clspv takes that route unconditionally, because there is no
+    // other emitter in the binary.
+    if (spirv.empty() && OSL::pvt::vulkan_llvm_spirv_active()) {
         OSL::pvt::VulkanAddressSpaceStats st
             = OSL::pvt::vulkan_address_space_stats(mod_ir);
         fprintf(stderr,

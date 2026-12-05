@@ -690,10 +690,13 @@ endif ()
 set (CLSPV_ROOT "" CACHE PATH
      "Directory holding include/clspv and the static clspv_core.lib/SPIRV-Tools.lib")
 set (CLSPV_LLVM_LIB_DIR "" CACHE PATH "Directory holding the LLVM/clang static libs clspv_core.lib was built against; empty means derive it from LLVM_DIR")
+# Compiled either way: without CLSPV_ROOT it provides the "not available" stubs,
+# so a clspv-free build still links and the renderer can tell that the LLVM
+# Vulkan backend is the only emitter it has.
+target_sources (${local_lib} PRIVATE clspv_util.cpp)
 if (CLSPV_ROOT AND EXISTS "${CLSPV_ROOT}/include/clspv/Compiler.h"
         AND EXISTS "${CLSPV_ROOT}/lib/clspv_core.lib")
     message (STATUS "clspv found at ${CLSPV_ROOT}: Vulkan SPIR-V backend enabled (static)")
-    target_sources (${local_lib} PRIVATE clspv_util.cpp)
     target_include_directories (${local_lib} PRIVATE "${CLSPV_ROOT}/include")
 
     if (NOT CLSPV_LLVM_LIB_DIR)
@@ -753,6 +756,13 @@ endif()
 
 target_sources (${local_lib} PRIVATE vulkan_legalize.cpp vulkan_abi_check.cpp vulkan_module.cpp
                 vulkan_spirv_llvm.cpp)
+
+# The group compiler only emits the per-group Vulkan IR when a device runtime
+# was built into this library; that IR is the input of either emitter, so it is
+# no longer tied to clspv being present.
+if (VULKAN_SHADEOPS_CLANG)
+    target_compile_definitions (${local_lib} PRIVATE OSL_USE_VULKAN_DEVICE_RUNTIME=1)
+endif ()
 
 # Emitter for LLVM's own SPIR-V backend (Vulkan flavor).  No clspv dependency:
 # it is compiled whenever the Vulkan backend is, so the renderer can switch

@@ -23,7 +23,11 @@
 #include "oslexec_pvt.h"
 #include "backendllvm.h"
 
-#if OSL_USE_CLSPV
+// The per-group Vulkan IR is the input of *either* emitter, so it is produced
+// whenever the device runtime was built into this library, not only when clspv
+// happens to be linked: with the LLVM SPIR-V backend it is the only input there
+// is.
+#if OSL_USE_CLSPV || OSL_USE_VULKAN_DEVICE_RUNTIME
 #    include "clspv_util.h"
 #    include "vulkan_legalize.h"
 
@@ -2530,7 +2534,7 @@ BackendLLVM::run()
         }
     }
 
-#if OSL_USE_CLSPV
+#if OSL_USE_CLSPV || OSL_USE_VULKAN_DEVICE_RUNTIME
     if (shadingsys().use_vulkan()) {
         // Lower this group far enough to become part of the whole-frame device
         // module: OSL IR -> device runtime link -> legalization.  The frame

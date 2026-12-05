@@ -17,6 +17,15 @@ namespace pvt {
 /// own SPIR-V backend instead of clspv (env OSL_VULKAN_LLVM_SPIRV=1).
 OSL_DLL_EXPORT bool vulkan_llvm_spirv_enabled ();
 
+/// True when the LLVM backend is what this process actually has to use: either
+/// it was asked for explicitly, or the build has no clspv to fall back on.
+///
+/// Everything downstream keys off this rather than off the environment, so a
+/// build configured without CLSPV_ROOT does not silently try an emitter that
+/// returns "OSL was built without clspv".  With clspv present the answer is
+/// still driven by OSL_VULKAN_LLVM_SPIRV, i.e. the default there is unchanged.
+OSL_DLL_EXPORT bool vulkan_llvm_spirv_active ();
+
 /// Emit Vulkan-flavor SPIR-V from the assembled device module IR text
 /// (the same text that is handed to clspv `-x ir`).
 ///

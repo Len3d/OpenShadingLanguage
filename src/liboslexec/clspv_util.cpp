@@ -67,9 +67,9 @@ clspv_compile(const std::string& opencl_source, const std::string& options,
     clspvFreeOutputBuildObjs(binary, log);
     return ok;
 #else
-    OSL_UNUSED(opencl_source);
-    OSL_UNUSED(options);
-    OSL_UNUSED(out_spirv);
+    (void)opencl_source;
+    (void)options;
+    (void)out_spirv;
     out_log = "OSL was built without clspv (set CLSPV_ROOT)";
     return false;
 #endif

@@ -32,6 +32,8 @@
 
 #include <OSL/oslconfig.h>
 
+#include "clspv_util.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -61,6 +63,15 @@ vulkan_llvm_spirv_enabled ()
         return env && *env && atoi(env) != 0;
     }();
     return enabled;
+}
+
+
+bool
+vulkan_llvm_spirv_active ()
+{
+    static const bool active
+        = vulkan_llvm_spirv_enabled() || !clspv_available();
+    return active;
 }
 
 
@@ -1305,8 +1316,8 @@ vulkan_compile_ir_via_llvm (const std::string& ir_text,
     // space 1 is translated before anything else looks at the module.  The
     // string is kept alive for the lifetime of the buffer view.
     std::string shaped_ir
-        = vulkan_llvm_spirv_enabled() ? storage_buffer_address_space(ir_text)
-                                      : std::string();
+        = vulkan_llvm_spirv_active() ? storage_buffer_address_space(ir_text)
+                                     : std::string();
     const std::string& ir
         = shaped_ir.empty() ? ir_text : shaped_ir;
 
@@ -1488,7 +1499,7 @@ vulkan_compile_ir_via_llvm (const std::string& ir_text,
         return false;
     }
     out_spirv = std::move(words);
-    if (vulkan_llvm_spirv_enabled()) {
+    if (vulkan_llvm_spirv_active()) {
         int fixed = strip_vulkan_forbidden_capabilities(out_spirv);
         fixed += drop_constant_storage_pool_variables(out_spirv);
         fixed += declare_vulkan_capabilities(out_spirv);
