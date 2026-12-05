@@ -248,6 +248,16 @@ static const int kTraversalStackStride = kTraversalStackDepth * 8;
 /// closures at all.
 static const int kKernelScratchStride = 12288;
 
+/// Ints of `FrameParams::wf_dbg` per pixel.
+///
+/// 0..3 are the four floats the flattened traversal publishes at its exit
+/// (direction, origin, hit id, node visits), 4..6 the material the shading pass
+/// ran, 7 the traversal's defensive-exit counter, 8..10 the NEE hand-off, and
+/// 12..15 the same four floats for the shadow slots, which must not publish
+/// into the frame buffer: those slots share a pixel with the path slot and
+/// would overwrite the radiance it has accumulated.
+static const int kDbgIntsPerPixel = 16;
+
 // -----------------------------------------------------------------------------
 // Whole-frame render layout (the Vulkan equivalent of cuda/optix_raytracer.cu)
 // -----------------------------------------------------------------------------

@@ -2202,7 +2202,7 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     size_t wf_hit_id = take(npix * sizeof(int));
     size_t wf_hit_ok = take(npix * sizeof(int));
     /// Bring-up counters (see `FrameParams::wf_dbg`), zero on upload.
-    size_t wf_dbg = take(npix * sizeof(int) * 12);
+    size_t wf_dbg = take(npix * sizeof(int) * kDbgIntsPerPixel);
     /// Traversal stack scratch, one block per pixel (see `wf_stack`).
     // One traversal stack per pixel and per intersection slot: the three slots
     // of a pixel run as independent work items, so each needs its own stack.
@@ -2536,7 +2536,11 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fp.wf_hit_ok         = (long long)wf_hit_ok;
     fp.wf_stack          = (long long)wf_stack;
     fp.wf_scratch        = (long long)wf_scratch;
-    fp.wf_dbg            = getenv("OSL_VK_DBG_COUNTS") ? (long long)wf_dbg : 0;
+    // The counter buffer is allocated and pointed at unconditionally: the
+    // intersection and shading kernels write it without a null check (a diamond
+    // in that position does not survive this backend), so the offset has to be
+    // valid even when nothing reads the numbers back.
+    fp.wf_dbg            = (long long)wf_dbg;
     fp.wf_nee_pending    = (long long)wf_nee_pending;
     fp.wf_p_x            = (long long)wf_p_x;
     fp.wf_p_y            = (long long)wf_p_y;
@@ -2987,8 +2991,10 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                     b, err);
                 return false;
             }
-            if (getenv("OSL_VK_DBG_COUNTS")) {
-                std::vector<int> dbg(npix * 12);
+            // TEMP-DIAG: `_NODUMP` still has the shader write the counters but
+            // skips the host read-back, which is one extra submit per wave.
+            if (getenv("OSL_VK_DBG_COUNTS") && !getenv("OSL_VK_DBG_NODUMP")) {
+                std::vector<int> dbg(npix * kDbgIntsPerPixel);
                 if (!m_vk->download(fp.wf_dbg, dbg.data(),
                                     dbg.size() * sizeof(int), err)) {
                     errhandler().errorfmt(
@@ -3000,7 +3006,7 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 for (size_t y = 0; y < fp.height; ++y) {
                     std::string row;
                     for (size_t x = 0; x < fp.width; ++x) {
-                        const int* d = &dbg[(y * fp.width + x) * 12];
+                        const int* d = &dbg[(y * fp.width + x) * kDbgIntsPerPixel];
                         char cell[48];
                         snprintf(cell, sizeof(cell), " %d/%d", d[0], d[6]);
                         row += cell;
@@ -3010,7 +3016,7 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 for (size_t y = 0; y < fp.height; ++y) {
                     std::string row;
                     for (size_t x = 0; x < fp.width; ++x) {
-                        const int* d = &dbg[(y * fp.width + x) * 12];
+                        const int* d = &dbg[(y * fp.width + x) * kDbgIntsPerPixel];
                         char cell[48];
                         snprintf(cell, sizeof(cell), " m%d/ci%d/s%d", d[1], d[2],
                                  d[4]);
@@ -3051,7 +3057,7 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 for (size_t y = 0; y < fp.height; ++y) {
                     std::string row;
                     for (size_t x = 0; x < fp.width; ++x) {
-                        const int* d = &dbg[(y * fp.width + x) * 12];
+                        const int* d = &dbg[(y * fp.width + x) * kDbgIntsPerPixel];
                         char cell[48];
                         snprintf(cell, sizeof(cell), " %d/%d/%d", d[8], d[9],
                                  d[10] - 100000);

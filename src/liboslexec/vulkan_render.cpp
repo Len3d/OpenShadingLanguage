@@ -6329,12 +6329,25 @@ extern "C" void osl_vk_wave_intersect(GlobalPtr base)
     // the walk stack between them would corrupt both.
     SceneView scene;
     WAVE_SCENE_SETUP(scene, pix * 3 + slot)
-    // DEBUG: the path slot publishes four floats from inside the flattened
-    // traversal, which is where a lost value would show up and the kernel's own
-    // copies of the ray would not.
-    scene.dbg = is_path ? (wf_fp(base, p->out_offset) + pix * 4) : nullptr;
-    scene.guard
-        = p->wf_dbg ? (wf_ip(base, p->wf_dbg) + pix * 12 + 7) : (VK_GLOBAL int*)0;
+    // DEBUG: the traversal publishes four floats at its exit (direction, origin,
+    // hit id, node visits) into its own slot of the counter buffer -- never into
+    // the frame buffer, which the shading pass owns: a shadow slot shares its
+    // pixel with the path slot and would clobber the radiance accumulated there.
+    //
+    // Neither field is a null pointer any more.  A zero here is what made the
+    // two kernels drop their entire remaining body -- the whole frame went grey
+    // with only the emitters lit, and a 17x17 frame lost the device outright
+    // when the waves were split.  Two constructs flipped together with that
+    // zero, this pointer and the two `if (p->wf_dbg)` diamonds in the shading
+    // body, so which of them is at fault is still open; `dbg` is not one of
+    // them, it pointed at the frame buffer in both cases.  What is settled is
+    // that the module may not be handed a zero in either place.
+    //
+    // The guard gets slot 7 of the record, which nothing else writes, so a
+    // malformed BVH still reports itself.
+    scene.dbg = wf_fp(base, p->wf_dbg) + pix * kDbgIntsPerPixel
+                + (is_path ? 0 : 12);
+    scene.guard = wf_ip(base, p->wf_dbg) + pix * kDbgIntsPerPixel + 7;
 
     Hit h = intersect_scene(scene, ray, tmax, skip_a, skip_b);
     if (is_path) {
@@ -6462,8 +6475,14 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
 
     // TEMP-DIAG: NEE hand-off state as this invocation saw it, before any of
     // the path logic below can return early.
-    if (p->wf_dbg) {
-        VK_GLOBAL int* d = wf_ip(base, p->wf_dbg) + pix * 12;
+    //
+    // Written unconditionally, not behind `if (p->wf_dbg)`: a diamond whose
+    // merge block is the next diamond (the early return below) is wired to the
+    // exit, so with the counters off the false path left the body entirely and
+    // nothing downstream of this point ever ran -- no radiance, no next ray.
+    // Three stores per pixel per wave buy a body that cannot be skipped.
+    {
+        VK_GLOBAL int* d = wf_ip(base, p->wf_dbg) + pix * kDbgIntsPerPixel;
         d[8]             = pending;
         d[9]             = wf_icp(base, p->wf_vis_l)[pix];
         d[10]            = (int)(out[pix * 4 + 0] * 1024.0f) + 100000;
@@ -6621,8 +6640,10 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                                                 r.rough, falsesect);
             // TEMP-DIAG: per-pixel counters in their own buffer, so nothing the
             // shading pass later adds to the frame buffer can hide them.
-            if (p->wf_dbg) {
-                VK_GLOBAL int* d = wf_ip(base, p->wf_dbg) + pix * 12;
+            // Unconditional for the same reason as the block above: a diamond
+            // in this position is not safe to skip on this backend.
+            {
+                VK_GLOBAL int* d = wf_ip(base, p->wf_dbg) + pix * kDbgIntsPerPixel;
                 d[0] += 1;          // how many times this pixel was shaded
                 d[1] = MAT;         // the material this kernel was built for
                 d[2] = (int)ci;     // the closure cursor the shader left
