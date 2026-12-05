@@ -2506,6 +2506,12 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fp.out_offset        = (long long)out_off;
     fp.arena_offset      = (long long)arena_off;
     fp.arena_stride      = (long long)kShadeBlockStride;
+    // Bring-up probe: perturb the two fields the shade kernel needs to reach
+    // its ShadeBlock, to find out whether the device actually reads them.
+    if (const char* e = getenv("OSL_VK_ARENA_SHIFT"))
+        fp.arena_offset += atoll(e);
+    if (const char* e = getenv("OSL_VK_ARENA_STRIDE"))
+        fp.arena_stride = atoll(e);
     fp.iparam_offset     = (long long)iparam_off;
     fp.iparam_stride     = (int)iparam_stride;
     // `-albedo SCALE` is the same switch on both paths: the device kernel sums
@@ -2619,6 +2625,8 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fp.area_offset       = (long long)area_off;
     fp.bvh_offset        = (long long)bvh_off;
     fp.bvh_index_offset  = (long long)bidx_off;
+    if (const char* e = getenv("OSL_VK_BIDX_SHIFT"))
+        fp.bvh_index_offset += atoll(e);
     fp.num_bvh_nodes     = (int)nbnodes;
     // DEBUG: publishing zero nodes makes the device walk take its linear-sweep
     // branch, which exercises the vertex fetch and the triangle test without
@@ -2887,6 +2895,75 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
         // names the kernel that caused it instead of the whole wave.
         const bool split_waves = getenv("OSL_VK_SPLIT_WAVES") != nullptr;
         int wave_s = s, wave_b = 0;
+        // Snapshot of the static geometry prefix, taken before the first
+        // dispatch: anything that moves afterwards is a device wild write.
+        std::vector<unsigned char> static_ref;
+        auto static_diff = [&](const char* what) {
+            size_t plen = (size_t)out_off;
+            if (const char* e = getenv("OSL_VK_PROBE_LEN"))
+                plen = (size_t)atoll(e);
+            std::vector<unsigned char> cur(plen);
+            std::string e2;
+            if (!m_vk->download(0, cur.data(), cur.size(), e2))
+                return;
+            if (static_ref.empty()) {
+                static_ref = cur;
+                fprintf(stderr, "[vulkan] static ref taken (%s)\n", what);
+                return;
+            }
+            size_t n = 0, first = (size_t)-1, last = 0;
+            for (size_t i = 0; i < cur.size(); ++i)
+                if (cur[i] != static_ref[i]) {
+                    ++n;
+                    if (first == (size_t)-1)
+                        first = i;
+                    last = i;
+                }
+            if (n)
+                fprintf(stderr,
+                        "[vulkan] static clobbered after %s (s%d b%d): %zu B in "
+                        "[%zu..%zu]\n",
+                        what, wave_s, wave_b, n, first, last);
+            static bool shown_offsets = false;
+            if (!shown_offsets) {
+                shown_offsets = true;
+                fprintf(stderr,
+                        "[vulkan] fp: kFrameParamsOffset=%d bvh_index_offset=%zu "
+                        "wf_org_x=%zu wf_thr_r=%zu wf_bpdf=%zu wf_dbg=%zu "
+                        "wf_bucket_index=%zu wf_vis_l=%zu wf_nee_pending=%zu "
+                        "struct=%zu buf{out=%zu arena=%zu stride=%zu bidx=%zu "
+                        "wf_dbg=%zu}\n",
+                        (int)kFrameParamsOffset,
+                        (size_t)offsetof(FrameParams, bvh_index_offset),
+                        (size_t)offsetof(FrameParams, wf_org_x),
+                        (size_t)offsetof(FrameParams, wf_thr_r),
+                        (size_t)offsetof(FrameParams, wf_bpdf),
+                        (size_t)offsetof(FrameParams, wf_dbg),
+                        (size_t)offsetof(FrameParams, wf_bucket_index),
+                        (size_t)offsetof(FrameParams, wf_vis_l),
+                        (size_t)offsetof(FrameParams, wf_nee_pending),
+                        sizeof(FrameParams),
+                        (size_t)out_off, (size_t)fp.arena_offset,
+                        (size_t)fp.arena_stride, (size_t)bidx_off,
+                        (size_t)wf_dbg);
+            }
+            if (n && getenv("OSL_VULKAN_PROBE_BVH_SHOW")) {
+                int shown = 0;
+                for (size_t i = 0; i + 4 <= cur.size() && shown < 40; i += 4) {
+                    unsigned oi, ni;
+                    memcpy(&oi, static_ref.data() + i, 4);
+                    memcpy(&ni, cur.data() + i, 4);
+                    if (oi == ni)
+                        continue;
+                    float nf;
+                    memcpy(&nf, &ni, 4);
+                    fprintf(stderr, "[vulkan]   +%zu: -> %g (%08x)\n", i, nf,
+                            ni);
+                    ++shown;
+                }
+            }
+            static_ref = cur;
+        };
         auto flush = [&](const char* what) {
             std::string fer;
             if (!m_vk->end_batch(fer)) {
@@ -2895,6 +2972,8 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                     wave_b, what, fer);
                 return false;
             }
+            if (getenv("OSL_VULKAN_PROBE_BVH"))
+                static_diff(what);
             if (!m_vk->begin_batch(fer)) {
                 errhandler().errorfmt(
                     "[vulkan] sample {} bounce {}: kernel {}: batch restart "
@@ -2906,6 +2985,71 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
         };
         for (int b = 0; b <= bounces; ++b) {
             wave_b = b;
+            if (getenv("OSL_VK_ZERO_SCRATCH") && b > 0) {
+                // If a miss at bounce 1 turns into a hit once the per-pixel
+                // kernel scratch is zeroed, the traversal is reading stale
+                // device memory left behind by the previous wave.
+                std::vector<unsigned char> z(3 * npix
+                                                 * (size_t)kKernelScratchStride,
+                                             0);
+                std::vector<unsigned char> zs(
+                    3 * npix * (size_t)kTraversalStackStride, 0);
+                if (!put(fp.wf_scratch, z.data(), z.size())
+                    || !put(fp.wf_stack, zs.data(), zs.size()))
+                    return false;
+                fprintf(stderr, "[vulkan] zeroed scratch at b%d\n", b);
+            }
+            if (getenv("OSL_VULKAN_PROBE_PATH") && s == 0 && b <= 2) {
+                // Host-only probe: the state the intersection pass is about to
+                // read, one wave before the end-of-wave probe below sees it.
+                std::vector<int> pre_a(npix);
+                std::vector<float> pre_oz(npix), pre_dz(npix);
+                int pre_live = 0;
+                m_vk->download(fp.wf_active, pre_a.data(), npix * sizeof(int),
+                               err);
+                m_vk->download(fp.wf_org_z, pre_oz.data(), npix * 4, err);
+                m_vk->download(fp.wf_dir_z, pre_dz.data(), npix * 4, err);
+                for (size_t i = 0; i < npix; ++i)
+                    pre_live += pre_a[i] ? 1 : 0;
+                int show = (int)std::min<size_t>(npix, 3);
+                for (int i = 0; i < show; ++i)
+                    fprintf(stderr,
+                            "[vulkan] pre-intersect b%d px%d active=%d o.z=%g "
+                            "d.z=%g\n",
+                            b, i, pre_a[i], pre_oz[i], pre_dz[i]);
+                fprintf(stderr, "[vulkan] pre-intersect b%d live=%d of %zu\n", b,
+                        pre_live, npix);
+            }
+            if (getenv("OSL_VULKAN_PROBE_BVH") && s == 0)
+                static_diff("loop start");
+            if (getenv("OSL_VULKAN_PROBE_CPU") && s == 0 && b <= 2) {
+                // Ask the CPU BVH the same questions the kernel is about to
+                // ask, so a device miss can be told apart from a ray that
+                // genuinely leaves the box.
+                std::vector<float> co(3 * npix), cd(3 * npix);
+                std::vector<int> cp(npix);
+                m_vk->download(fp.wf_org_x, co.data(), npix * 4, err);
+                m_vk->download(fp.wf_org_y, co.data() + npix, npix * 4, err);
+                m_vk->download(fp.wf_org_z, co.data() + 2 * npix, npix * 4,
+                               err);
+                m_vk->download(fp.wf_dir_x, cd.data(), npix * 4, err);
+                m_vk->download(fp.wf_dir_y, cd.data() + npix, npix * 4, err);
+                m_vk->download(fp.wf_dir_z, cd.data() + 2 * npix, npix * 4,
+                               err);
+                m_vk->download(fp.wf_prev, cp.data(), npix * 4, err);
+                int show = (int)std::min<size_t>(npix, 3);
+                for (int i = 0; i < show; ++i) {
+                    Ray cr(Vec3(co[i], co[npix + i], co[2 * npix + i]),
+                           Vec3(cd[i], cd[npix + i], cd[2 * npix + i]), 0.0f,
+                           0.0f, 0.0f, Ray::CAMERA);
+                    Intersection hit = scene.intersect(cr, 1e30f,
+                                                       (unsigned)cp[i]);
+                    fprintf(stderr,
+                            "[vulkan] cpu-hit b%d px%d prev=%d hit=(ok%d "
+                            "id%u t%g)\n",
+                            b, i, cp[i], hit.t < 1e30f ? 1 : 0, hit.id, hit.t);
+                }
+            }
             const unsigned nray = nee_pending ? groups_ray : groups_path;
             const int nm        = (int)nmat;
             const size_t argstep = 3 * sizeof(unsigned);
@@ -3225,6 +3369,19 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 m_vk->download(fp.wf_hit_t, ht.data(), npix * 4, err);
                 m_vk->download(fp.wf_hit_id, hid.data(), npix * 4, err);
                 m_vk->download(fp.wf_hit_ok, hok.data(), npix * 4, err);
+                if (getenv("OSL_VULKAN_PROBE_DBG")) {
+                    std::vector<int> dbgi(npix * 16);
+                    m_vk->download(fp.wf_dbg, dbgi.data(), npix * 16 * 4, err);
+                    int show = (int)std::min<size_t>(npix, 4);
+                    for (int i = 0; i < show; ++i) {
+                        const int* d = dbgi.data() + i * 16;
+                        fprintf(stderr,
+                                "[vulkan] dbgrec b%d px%d:", b, i);
+                        for (int k = 0; k < 16; ++k)
+                            fprintf(stderr, " %d", d[k]);
+                        fprintf(stderr, "\n");
+                    }
+                }
                 for (size_t i = 0; i < npix; ++i)
                     fprintf(stderr,
                             "[vulkan] path b%d px%zu active=%d depth=%d "
@@ -3239,6 +3396,8 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 break;
             }
             nee_pending = any_nee;
+            if (getenv("OSL_VK_NO_NEE"))
+                nee_pending = false;
         }
         if (!m_vk->download(out_off, one.data(), one.size() * sizeof(float),
                             err)) {
