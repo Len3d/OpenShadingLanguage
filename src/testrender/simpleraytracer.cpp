@@ -2202,7 +2202,7 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     size_t wf_hit_id = take(npix * sizeof(int));
     size_t wf_hit_ok = take(npix * sizeof(int));
     /// Bring-up counters (see `FrameParams::wf_dbg`), zero on upload.
-    size_t wf_dbg = take(npix * sizeof(int) * 8);
+    size_t wf_dbg = take(npix * sizeof(int) * 12);
     /// Traversal stack scratch, one block per pixel (see `wf_stack`).
     // One traversal stack per pixel and per intersection slot: the three slots
     // of a pixel run as independent work items, so each needs its own stack.
@@ -2798,6 +2798,8 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fprintf(stderr,
             "[vulkan] frame: %zu tris, %zu verts, %zu lightprims, %zu px, %u groups\n",
             ntris, nverts, lp_count, npix, (unsigned)((npix + kWorkgroupSize - 1) / kWorkgroupSize));
+    fprintf(stderr, "[vulkan] layout: %zu of %zu bytes used (scratch %zu)\n",
+            cursor, (size_t)m_vk->capacity(), (size_t)wf_scratch);
     if (getenv("OSL_VK_DEBUG_FRAME")) {
         fprintf(stderr,
                 "[vulkan] debug: bg_shader_id=%d bg_res=%d invjac=%g bg_color=%g,%g,%g"
@@ -2986,7 +2988,7 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 return false;
             }
             if (getenv("OSL_VK_DBG_COUNTS")) {
-                std::vector<int> dbg(npix * 8);
+                std::vector<int> dbg(npix * 12);
                 if (!m_vk->download(fp.wf_dbg, dbg.data(),
                                     dbg.size() * sizeof(int), err)) {
                     errhandler().errorfmt(
@@ -2998,9 +3000,9 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 for (size_t y = 0; y < fp.height; ++y) {
                     std::string row;
                     for (size_t x = 0; x < fp.width; ++x) {
-                        const int* d = &dbg[(y * fp.width + x) * 8];
+                        const int* d = &dbg[(y * fp.width + x) * 12];
                         char cell[48];
-                        snprintf(cell, sizeof(cell), " %d/%d", d[0], d[7]);
+                        snprintf(cell, sizeof(cell), " %d/%d", d[0], d[6]);
                         row += cell;
                     }
                     fprintf(stderr, "[vulkan] dbg: %2zu |%s\n", y, row.c_str());
@@ -3008,10 +3010,51 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 for (size_t y = 0; y < fp.height; ++y) {
                     std::string row;
                     for (size_t x = 0; x < fp.width; ++x) {
-                        const int* d = &dbg[(y * fp.width + x) * 8];
+                        const int* d = &dbg[(y * fp.width + x) * 12];
                         char cell[48];
                         snprintf(cell, sizeof(cell), " m%d/ci%d/s%d", d[1], d[2],
                                  d[4]);
+                        row += cell;
+                    }
+                    fprintf(stderr, "[vulkan] dbg: %2zu |%s\n", y, row.c_str());
+                }
+                std::vector<unsigned> args(m_vk_shade.size() * 3);
+                if (m_vk->download(fp.wf_dispatch_args, args.data(),
+                                   args.size() * sizeof(unsigned), err)) {
+                    fprintf(stderr, "[vulkan] dbg: b=%d dispatch groups:", b);
+                    for (size_t m = 0; m < m_vk_shade.size(); ++m)
+                        fprintf(stderr, " %u", args[m * 3]);
+                    fprintf(stderr, "\n");
+                }
+                std::vector<int> buckets(nmat * bucket_stride);
+                if (m_vk->download(fp.wf_bucket_index, buckets.data(),
+                                   buckets.size() * sizeof(int), err)) {
+                    fprintf(stderr, "[vulkan] dbg: b=%d buckets:", b);
+                    for (size_t m = 0; m < nmat; ++m) {
+                        const int* bk = &buckets[m * bucket_stride];
+                        int pos = 0, neg = 0, bad = 0;
+                        for (size_t k = 0; k < bucket_stride; ++k) {
+                            if (bk[k] < 0)
+                                ++neg;
+                            else {
+                                ++pos;
+                                if ((size_t)bk[k] >= npix)
+                                    ++bad;
+                            }
+                        }
+                        fprintf(stderr, " m%zu[p%d n%d x%d f%d]", m, pos, neg,
+                                bad, bk[0]);
+                    }
+                    fprintf(stderr, "\n");
+                }
+                fprintf(stderr, "[vulkan] dbg: b=%d pending/vis_l/out_r\n", b);
+                for (size_t y = 0; y < fp.height; ++y) {
+                    std::string row;
+                    for (size_t x = 0; x < fp.width; ++x) {
+                        const int* d = &dbg[(y * fp.width + x) * 12];
+                        char cell[48];
+                        snprintf(cell, sizeof(cell), " %d/%d/%d", d[8], d[9],
+                                 d[10] - 100000);
                         row += cell;
                     }
                     fprintf(stderr, "[vulkan] dbg: %2zu |%s\n", y, row.c_str());

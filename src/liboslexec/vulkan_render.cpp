@@ -6295,11 +6295,12 @@ extern "C" void osl_vk_wave_intersect(GlobalPtr base)
     float tmax = is_path && !wr.active ? -1.0f : inf();
     int skip_a = wr.prev;
     int skip_b = -1;
+    bool wanted = true;  // DEBUG: mirrored for the shadow diagnostics below
 
     VK_GLOBAL int* vis = wf_ip(base, (slot == 1) ? p->wf_vis_bg : p->wf_vis_l);
     if (!is_path) {
-        const int bit     = (slot == 1) ? 1 : 2;
-        const bool wanted = (wf_icp(base, p->wf_nee_pending)[pix] & bit) != 0;
+        const int bit = (slot == 1) ? 1 : 2;
+        wanted        = (wf_icp(base, p->wf_nee_pending)[pix] & bit) != 0;
         vis[pix]          = 0;
         ray.origin = mk(wf_fcp(base, p->wf_p_x)[pix],
                         wf_fcp(base, p->wf_p_y)[pix],
@@ -6333,7 +6334,7 @@ extern "C" void osl_vk_wave_intersect(GlobalPtr base)
     // copies of the ray would not.
     scene.dbg = is_path ? (wf_fp(base, p->out_offset) + pix * 4) : nullptr;
     scene.guard
-        = p->wf_dbg ? (wf_ip(base, p->wf_dbg) + pix * 8 + 7) : (VK_GLOBAL int*)0;
+        = p->wf_dbg ? (wf_ip(base, p->wf_dbg) + pix * 12 + 7) : (VK_GLOBAL int*)0;
 
     Hit h = intersect_scene(scene, ray, tmax, skip_a, skip_b);
     if (is_path) {
@@ -6457,6 +6458,15 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
         }
         // Consumed.  The next wave publishes a fresh pair.
         wf_ip(base, p->wf_nee_pending)[pix] = 0;
+    }
+
+    // TEMP-DIAG: NEE hand-off state as this invocation saw it, before any of
+    // the path logic below can return early.
+    if (p->wf_dbg) {
+        VK_GLOBAL int* d = wf_ip(base, p->wf_dbg) + pix * 12;
+        d[8]             = pending;
+        d[9]             = wf_icp(base, p->wf_vis_l)[pix];
+        d[10]            = (int)(out[pix * 4 + 0] * 1024.0f) + 100000;
     }
 
     if (!r.active)
@@ -6612,13 +6622,14 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             // TEMP-DIAG: per-pixel counters in their own buffer, so nothing the
             // shading pass later adds to the frame buffer can hide them.
             if (p->wf_dbg) {
-                VK_GLOBAL int* d = wf_ip(base, p->wf_dbg) + pix * 8;
+                VK_GLOBAL int* d = wf_ip(base, p->wf_dbg) + pix * 12;
                 d[0] += 1;          // how many times this pixel was shaded
                 d[1] = MAT;         // the material this kernel was built for
                 d[2] = (int)ci;     // the closure cursor the shader left
                 d[3] = ncomp;       // entries the flattening produced
                 d[4] = (int)shaderID;
                 d[5] = (int)r.depth;
+                d[6] = wf_icp(base, p->wf_vis_l)[pix];  // light visibility
             }
             if (ncomp > 0) {
                 all_delta = 1;
