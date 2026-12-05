@@ -465,6 +465,10 @@ struct SceneView {
     /// DEBUG: four floats per pixel the traversal publishes for the host when
     /// `OSL_VULKAN_DEBUG_PIXEL` is set.  Null on the shadow slots.
     VK_GLOBAL float* dbg;
+    /// DEBUG: how many times the traversal took one of its defensive exits
+    /// (a malformed node index, an out-of-range primitive, a full stack).  Each
+    /// one turns the ray into a miss, so a nonzero count is a wrong image.
+    VK_GLOBAL int* guard;
 };
 
 // --- helpers for the sheared watertight traversal (bvh.cpp:220-262) ---------
@@ -616,8 +620,11 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
         // that the traversal itself would then walk off the end of the arena
         // with.  Ending the ray here keeps a driver page fault out of the
         // picture; it costs the hit only if the BVH were malformed.
-        if (ni < 0 || ni >= (int)s.num_bvh_nodes)
+        if (ni < 0 || ni >= (int)s.num_bvh_nodes) {
+            if (s.guard)
+                ++s.guard[0];
             continue;
+        }
         VK_GLOBAL const BvhNodeVK* node
             = (VK_GLOBAL const BvhNodeVK*)((GlobalCPtr)s.nodes
                                            + (unsigned long long)ni
@@ -625,13 +632,19 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
         const unsigned nprims   = node->nprims;
         if (nprims) {
             const unsigned base = node->child;
-            if (base >= (unsigned)s.ntris)
+            if (base >= (unsigned)s.ntris) {
+                if (s.guard)
+                    ++s.guard[0];
                 continue;
+            }
             for (unsigned i = 0; i < nprims; ++i) {
                 const int id = (int)*(VK_GLOBAL const unsigned*)((GlobalCPtr)s.bvh_idx
                                     + (unsigned long long)(base + i) * 4ULL);
-                if (id < 0 || id >= s.ntris)
+                if (id < 0 || id >= s.ntris) {
+                    if (s.guard)
+                        ++s.guard[0];
                     continue;
+                }
                 if (id == skip_id || id == skip_id_b)
                     continue;  // the surface we just left, or the lit triangle
                 TriangleIndices ti = tri_at((GlobalCPtr)s.tris, id);
@@ -671,8 +684,11 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
         } else {
             int c1 = (int)node->child;
             int c2 = c1 + 1;
-            if (c1 < 0 || c2 >= (int)s.num_bvh_nodes)
+            if (c1 < 0 || c2 >= (int)s.num_bvh_nodes) {
+                if (s.guard)
+                    ++s.guard[0];
                 continue;
+            }
             float d1 = 0.0f, d2 = 0.0f;
             bool hit1 = box_intersect_vk(org, rdir, best, s.nodes[c1].bounds,
                                          &d1);
@@ -693,8 +709,11 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
             // kTraversalStackDepth entries deep: writing past it would spill
             // into the next path's state and, at the end of the buffer, off the
             // arena entirely.  Stop the ray instead.
-            if (stackPtr + 2 > kTraversalStackDepth)
+            if (stackPtr + 2 > kTraversalStackDepth) {
+                if (s.guard)
+                    ++s.guard[0];
                 break;
+            }
             stack_node_set(stack, stackPtr, c2);
             stack_dist_set(stack, stackPtr, d2);
             if (hit2)
@@ -6313,6 +6332,8 @@ extern "C" void osl_vk_wave_intersect(GlobalPtr base)
     // traversal, which is where a lost value would show up and the kernel's own
     // copies of the ray would not.
     scene.dbg = is_path ? (wf_fp(base, p->out_offset) + pix * 4) : nullptr;
+    scene.guard
+        = p->wf_dbg ? (wf_ip(base, p->wf_dbg) + pix * 8 + 7) : (VK_GLOBAL int*)0;
 
     Hit h = intersect_scene(scene, ray, tmax, skip_a, skip_b);
     if (is_path) {
@@ -6588,6 +6609,17 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             // NEE and MIS sums.
             int ncomp = collect_closure_entries(sg, p, base, pix, ci, wov,
                                                 r.rough, falsesect);
+            // TEMP-DIAG: per-pixel counters in their own buffer, so nothing the
+            // shading pass later adds to the frame buffer can hide them.
+            if (p->wf_dbg) {
+                VK_GLOBAL int* d = wf_ip(base, p->wf_dbg) + pix * 8;
+                d[0] += 1;          // how many times this pixel was shaded
+                d[1] = MAT;         // the material this kernel was built for
+                d[2] = (int)ci;     // the closure cursor the shader left
+                d[3] = ncomp;       // entries the flattening produced
+                d[4] = (int)shaderID;
+                d[5] = (int)r.depth;
+            }
             if (ncomp > 0) {
                 all_delta = 1;
                 for (int i = 0; i < ncomp; ++i) {

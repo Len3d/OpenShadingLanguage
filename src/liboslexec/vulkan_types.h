@@ -418,6 +418,9 @@ struct FrameParams {
     /// by the next wave: the storage of the stack objects a *kernel* declares
     /// (its SceneView, its Ray, its Hit).  See `kKernelScratchStride`.
     long long wf_scratch;
+    /// Bring-up counters, `npix * 8` ints.  Written only when
+    /// `OSL_VK_DBG_COUNTS` is set, so a release frame never touches it.
+    long long wf_dbg;
     /// NEE shadow rays.  The shading pass cannot traverse the BVH itself: it
     /// would inline a second and a third copy of the walk (about 10.7k SPIR-V
     /// words each).  It publishes the rays it wants to shoot here instead, and

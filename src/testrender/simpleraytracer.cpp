@@ -2201,6 +2201,8 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     size_t wf_hit_v  = take(npix * sizeof(float));
     size_t wf_hit_id = take(npix * sizeof(int));
     size_t wf_hit_ok = take(npix * sizeof(int));
+    /// Bring-up counters (see `FrameParams::wf_dbg`), zero on upload.
+    size_t wf_dbg = take(npix * sizeof(int) * 8);
     /// Traversal stack scratch, one block per pixel (see `wf_stack`).
     // One traversal stack per pixel and per intersection slot: the three slots
     // of a pixel run as independent work items, so each needs its own stack.
@@ -2534,6 +2536,7 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fp.wf_hit_ok         = (long long)wf_hit_ok;
     fp.wf_stack          = (long long)wf_stack;
     fp.wf_scratch        = (long long)wf_scratch;
+    fp.wf_dbg            = getenv("OSL_VK_DBG_COUNTS") ? (long long)wf_dbg : 0;
     fp.wf_nee_pending    = (long long)wf_nee_pending;
     fp.wf_p_x            = (long long)wf_p_x;
     fp.wf_p_y            = (long long)wf_p_y;
@@ -2955,6 +2958,20 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                         b, m, err);
                     return false;
                 }
+                // Every shading kernel hands out stack objects from the same
+                // scratch region, indexed by the *dispatch* id and not by the
+                // pixel (kKernelScratchStride), so two materials dispatched
+                // back to back write the same bytes.  Without this barrier the
+                // driver is free to overlap them, and an invocation reads its
+                // neighbour's stack frame: closures vanish (`ci` comes back
+                // -1) and whole walls go black.
+                if (!m_vk->record_barrier(err)) {
+                    errhandler().errorfmt(
+                        "[vulkan] sample {} bounce {}: shade {} barrier "
+                        "failed: {}",
+                        s, b, m, err);
+                    return false;
+                }
                 if (split_waves) {
                     char label[32];
                     snprintf(label, sizeof(label), "shade_%d", m);
@@ -2967,6 +2984,38 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                     "[vulkan] sample {} bounce {}: wave submit failed: {}", s,
                     b, err);
                 return false;
+            }
+            if (getenv("OSL_VK_DBG_COUNTS")) {
+                std::vector<int> dbg(npix * 8);
+                if (!m_vk->download(fp.wf_dbg, dbg.data(),
+                                    dbg.size() * sizeof(int), err)) {
+                    errhandler().errorfmt(
+                        "[vulkan] sample {} bounce {}: dbg read-back failed: {}",
+                        s, b, err);
+                    return false;
+                }
+                fprintf(stderr, "[vulkan] dbg: b=%d shade-count per pixel\n", b);
+                for (size_t y = 0; y < fp.height; ++y) {
+                    std::string row;
+                    for (size_t x = 0; x < fp.width; ++x) {
+                        const int* d = &dbg[(y * fp.width + x) * 8];
+                        char cell[48];
+                        snprintf(cell, sizeof(cell), " %d/%d", d[0], d[7]);
+                        row += cell;
+                    }
+                    fprintf(stderr, "[vulkan] dbg: %2zu |%s\n", y, row.c_str());
+                }
+                for (size_t y = 0; y < fp.height; ++y) {
+                    std::string row;
+                    for (size_t x = 0; x < fp.width; ++x) {
+                        const int* d = &dbg[(y * fp.width + x) * 8];
+                        char cell[48];
+                        snprintf(cell, sizeof(cell), " m%d/ci%d/s%d", d[1], d[2],
+                                 d[4]);
+                        row += cell;
+                    }
+                    fprintf(stderr, "[vulkan] dbg: %2zu |%s\n", y, row.c_str());
+                }
             }
             if (getenv("OSL_VK_DEBUG_FRAME")) {
                 // The hit ids only exist on the device now, so this asks for
