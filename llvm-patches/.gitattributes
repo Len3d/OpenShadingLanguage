@@ -1,0 +1,4 @@
+# A unified diff has to keep LF line endings everywhere: with core.autocrlf a
+# checkout would turn the patch body into CRLF and both `git apply` and
+# `patch -p1` then reject it against LF sources.
+*.patch -text

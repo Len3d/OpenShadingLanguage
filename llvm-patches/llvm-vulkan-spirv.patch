@@ -1,0 +1,1133 @@
+diff --git a/llvm/include/llvm/Support/SPIRVAddrSpace.h b/llvm/include/llvm/Support/SPIRVAddrSpace.h
+index 79f4967..5b045cb 100644
+--- a/llvm/include/llvm/Support/SPIRVAddrSpace.h
++++ b/llvm/include/llvm/Support/SPIRVAddrSpace.h
+@@ -40,6 +40,9 @@ enum AddressSpace : unsigned {
+   StorageBuffer = 11,
+   Uniform = 12,
+   PushConstant = 13,
++  // Vulkan buffer-device-address pointers.  Not a SPIR-V storage class
++  // number: SPIR-V spells this class PhysicalStorageBufferEXT (5349).
++  PhysicalStorageBuffer = 14,
+ };
+ 
+ } // end namespace SPIRVAS
+diff --git a/llvm/lib/Target/SPIRV/SPIRVAsmPrinter.cpp b/llvm/lib/Target/SPIRV/SPIRVAsmPrinter.cpp
+index 6ce8677..3ad815c 100644
+--- a/llvm/lib/Target/SPIRV/SPIRVAsmPrinter.cpp
++++ b/llvm/lib/Target/SPIRV/SPIRVAsmPrinter.cpp
+@@ -122,7 +122,7 @@ public:
+   void emitInstruction(const MachineInstr *MI) override;
+   void emitFunctionEntryLabel() override {}
+   void emitFunctionHeader() override;
+-  void emitFunctionBodyStart() override {}
++  void emitFunctionBodyStart() override;
+   void emitFunctionBodyEnd() override;
+   void emitBasicBlockStart(const MachineBasicBlock &MBB) override;
+   void emitBasicBlockEnd(const MachineBasicBlock &MBB) override {}
+@@ -226,6 +226,34 @@ void SPIRVAsmPrinter::outputOpFunctionEnd() {
+   outputMCInst(FunctionEndInst);
+ }
+ 
++void SPIRVAsmPrinter::emitFunctionBodyStart() {
++  // OpSelectionMerge and OpLoopMerge must be the second-to-last instruction of
++  // their block, immediately before the terminator.  Address lowering can end
++  // up appending index computations after the merge instruction was selected,
++  // which the module validator rejects ("OpSelectionMerge must immediately
++  // precede either an OpBranchConditional or OpSwitch instruction"), so move it
++  // back in front of the terminator before the block is printed.
++  if (isHidden() || MF == nullptr)
++    return;
++  for (MachineBasicBlock &MBB : *MF) {
++    if (MBB.size() < 3)
++      continue;
++    for (auto It = MBB.begin(), E = MBB.end(); It != E; ++It) {
++      const unsigned Opcode = It->getOpcode();
++      if (Opcode != SPIRV::OpSelectionMerge && Opcode != SPIRV::OpLoopMerge)
++        continue;
++      auto Next = std::next(It);
++      if (Next == E || std::next(Next) == E)
++        break; // Already in place.
++      MachineInstr *Merge = &*It;
++      MachineBasicBlock::iterator Terminator = std::prev(E);
++      MBB.remove_instr(Merge);
++      MBB.insert(Terminator, Merge);
++      break; // A block carries at most one merge instruction.
++    }
++  }
++}
++
+ void SPIRVAsmPrinter::emitFunctionBodyEnd() {
+   if (!isHidden())
+     outputOpFunctionEnd();
+diff --git a/llvm/lib/Target/SPIRV/SPIRVLegalizerInfo.cpp b/llvm/lib/Target/SPIRV/SPIRVLegalizerInfo.cpp
+index f568e8d..048cb90 100644
+--- a/llvm/lib/Target/SPIRV/SPIRVLegalizerInfo.cpp
++++ b/llvm/lib/Target/SPIRV/SPIRVLegalizerInfo.cpp
+@@ -104,11 +104,13 @@ SPIRVLegalizerInfo::SPIRVLegalizerInfo(const SPIRVSubtarget &ST) {
+   const LLT p11 = LLT::pointer(SPIRVAS::StorageBuffer, PSize);
+   const LLT p12 = LLT::pointer(SPIRVAS::Uniform, PSize);
+   const LLT p13 = LLT::pointer(SPIRVAS::PushConstant, PSize);
++  const LLT p14 = LLT::pointer(SPIRVAS::PhysicalStorageBuffer, PSize);
+ 
+   // TODO: remove copy-pasting here by using concatenation in some way.
+   auto allPtrsScalarsAndVectors = {
+       p0,    p1,    p2,    p3,    p4,    p5,    p6,     p7,     p8,
+-      p9,    p10,   p11,   p12,   p13,   s1,    s8,     s16,    s32,
++      p9,    p10,   p11,   p12,   p13,   p14,   s1,     s8,     s16,
++      s32,
+       s64,   s128,  v2s1,  v2s8,  v2s16, v2s32, v2s64,  v3s1,   v3s8,
+       v3s16, v3s32, v3s64, v4s1,  v4s8,  v4s16, v4s32,  v4s64,  v8s1,
+       v8s8,  v8s16, v8s32, v8s64, v16s1, v16s8, v16s16, v16s32, v16s64};
+@@ -176,10 +178,12 @@ SPIRVLegalizerInfo::SPIRVLegalizerInfo(const SPIRVSubtarget &ST) {
+       ST.isShader() ? allShaderFloatVectors : allFloatVectors;
+ 
+   auto allFloatAndIntScalarsAndPtrs = {s8, s16, s32, s64, p0,  p1,
++                                     p14,
+                                        p2, p3,  p4,  p5,  p6,  p7,
+                                        p8, p9,  p10, p11, p12, p13};
+ 
+-  auto allPtrs = {p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13};
++  auto allPtrs = {p0, p1,  p2,  p3,  p4,  p5,  p6,  p7,
++                p8, p9,  p10, p11, p12, p13, p14};
+ 
+   auto &allowedVectorTypes = ST.isShader() ? allShaderVectors : allVectors;
+ 
+diff --git a/llvm/lib/Target/SPIRV/SPIRVModuleAnalysis.cpp b/llvm/lib/Target/SPIRV/SPIRVModuleAnalysis.cpp
+index c7fb5f2..246c135 100644
+--- a/llvm/lib/Target/SPIRV/SPIRVModuleAnalysis.cpp
++++ b/llvm/lib/Target/SPIRV/SPIRVModuleAnalysis.cpp
+@@ -250,6 +250,7 @@ void SPIRVModuleAnalysisImpl::setBaseInfo(const Module &M) {
+   if (MAI.Mem == SPIRV::MemoryModel::VulkanKHR)
+     MAI.Reqs.addExtension(SPIRV::Extension::SPV_KHR_vulkan_memory_model);
+ 
++
+   if (!ST->isShader()) {
+     // TODO: check if it's required by default.
+     MAI.ExtInstSetMap[static_cast<unsigned>(
+@@ -963,6 +964,11 @@ void SPIRV::RequirementHandler::checkSatisfiable(
+   for (auto Cap : MinimalCaps) {
+     if (AvailableCaps.contains(Cap) && !AvoidCaps.S.contains(Cap))
+       continue;
++    if (getenv("SPIRV_REQ_TRACE"))
++      errs() << "[req] capability not supported: "
++             << getSymbolicOperandMnemonic(OperandCategory::CapabilityOperand,
++                                           Cap)
++             << "\n";
+     LLVM_DEBUG(dbgs() << "Capability not supported: "
+                       << getSymbolicOperandMnemonic(
+                              OperandCategory::CapabilityOperand, Cap)
+@@ -973,6 +979,11 @@ void SPIRV::RequirementHandler::checkSatisfiable(
+   for (auto Ext : AllExtensions) {
+     if (ST.canUseExtension(Ext))
+       continue;
++    if (getenv("SPIRV_REQ_TRACE"))
++      errs() << "[req] extension not supported: "
++             << getSymbolicOperandMnemonic(OperandCategory::ExtensionOperand,
++                                           Ext)
++             << "\n";
+     LLVM_DEBUG(dbgs() << "Extension not supported: "
+                       << getSymbolicOperandMnemonic(
+                              OperandCategory::ExtensionOperand, Ext)
+@@ -980,6 +991,11 @@ void SPIRV::RequirementHandler::checkSatisfiable(
+     IsSatisfiable = false;
+   }
+ 
++  if (getenv("SPIRV_REQ_TRACE") && (!MinVersion.empty() || !MaxVersion.empty()))
++    errs() << "[req] min=" << MinVersion.getAsString()
++           << " max=" << MaxVersion.getAsString()
++           << " target=" << TargetVer.getAsString() << "\n";
++
+   if (!IsSatisfiable)
+     report_fatal_error("Unable to meet SPIR-V requirements for this target.");
+ }
+@@ -1111,6 +1127,13 @@ void RequirementHandler::initAvailableCapabilitiesForVulkan(
+     addAvailableCaps({Capability::VariablePointersStorageBuffer,
+                       Capability::VariablePointers});
+ 
++  // Physical addressing (OpConvertPtrToU/OpConvertUToPtr, nonzero
++  // spirv.AddressingModel) is otherwise unimplemented for the Vulkan
++  // environment.  Upstream keeps it behind the extension flag; the producer
++  // (OSL) appends the OpExtension line itself, so the capability is simply
++  // available here.
++  addAvailableCaps({Capability::PhysicalStorageBufferAddressesEXT});
++
+   // Became core in Vulkan 1.1.
+   if (ST.isAtLeastSPIRVVer(VersionTuple(1, 3)))
+     addAvailableCaps({Capability::DrawParameters, Capability::MultiView});
+diff --git a/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp b/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp
+index e5bba9b..272028b 100644
+--- a/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp
++++ b/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp
+@@ -13,21 +13,27 @@
+ #include "SPIRVSubtarget.h"
+ #include "SPIRVUtils.h"
+ #include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/SCCIterator.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/PostDominators.h"
+ #include "llvm/IR/CFG.h"
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Instructions.h"
+ #include "llvm/IR/IntrinsicInst.h"
+ #include "llvm/IR/Intrinsics.h"
+ #include "llvm/IR/IntrinsicsSPIRV.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Transforms/Utils.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+ #include "llvm/Transforms/Utils/Cloning.h"
+ #include "llvm/Transforms/Utils/LoopSimplify.h"
+ #include "llvm/Transforms/Utils/LowerMemIntrinsics.h"
++#include <functional>
+ #include <optional>
++#include <queue>
+ #include <stack>
+ 
+ using namespace llvm;
+@@ -1023,6 +1029,758 @@ class SPIRVStructurizerImpl {
+     return Modified;
+   }
+ 
++  // Returns the depth of |BB| in |DT| (0 for the entry block).
++  static unsigned blockDepth(const DomTreeBuilder::BBDomTree &DT,
++                             BasicBlock *BB) {
++    unsigned Depth = 0;
++    for (auto *Node = DT.getNode(BB); Node != nullptr && Node->getIDom();
++         Node = Node->getIDom())
++      ++Depth;
++    return Depth;
++  }
++
++  // The restructuring above creates exit blocks that several constructs end up
++  // sharing: a switch and a selection leaving a loop through the same block, for
++  // instance.  SPIR-V requires a merge block to belong to a single construct
++  // (the validator reports "Block ... is already a merge block for another
++  // header"), so give every construct its own.  For each header after the
++  // outermost one a new block is inserted in front of the shared merge point;
++  // the edges leaving that header's construct are retargeted to it, and the
++  // values they carried move into phis there, so the merge point sees a single
++  // incoming edge from the new block instead of several.
++  // Two shapes make a merge block invalid, and both are produced by the
++  // restructuring above rather than by the input IR:
++  //
++  //   * two constructs end up sharing one merge point (a switch and a selection
++  //     that leave a loop through the same block) -- "Block ... is already a
++  //     merge block for another header";
++  //   * a block keeps a merge instruction but its header no longer dominates
++  //     every edge into it, because the exit of an enclosing construct was
++  //     merged into the same block -- "the selection construct with the
++  //     selection header ... does not structurally dominate the merge block".
++  //
++  // Both are fixed the same way: the edges that do belong to the construct are
++  // retargeted into a block of their own, which becomes its merge point, and
++  // the values those edges carried move into phis there, so the old merge point
++  // sees a single edge from the new block instead of several.
++  bool fixMergeBlocks(Function &F) {
++    bool Modified = false;
++    for (int Guard = 0; Guard < 256; ++Guard) {
++      DomTreeBuilder::BBDomTree DT;
++      DT.recalculate(F);
++
++      // Merge point -> every merge instruction that designates it.
++      DenseMap<BasicBlock *, SmallVector<Instruction *, 4>> Users;
++      for (BasicBlock &BB : F)
++        for (Instruction &I : BB)
++          if (isMergeInstruction(&I))
++            if (BasicBlock *M = getDesignatedMergeBlock(&I))
++              Users[M].push_back(&I);
++
++      bool Changed = false;
++      for (auto &[Merge, MergeInstructions] : Users) {
++        // Whichever construct needs a block of its own, innermost first: the
++        // outermost one can keep the block when it only ever enters from
++        // inside its own construct.
++        llvm::sort(MergeInstructions, [&](Instruction *L, Instruction *R) {
++          return blockDepth(DT, L->getParent()) < blockDepth(DT, R->getParent());
++        });
++
++        for (unsigned Idx = 0; Idx < MergeInstructions.size(); ++Idx) {
++          Instruction *MergeInstruction = MergeInstructions[Idx];
++          BasicBlock *Header = MergeInstruction->getParent();
++          if (Header == Merge)
++            continue;
++
++          BlockSet Redirect;
++          for (BasicBlock *P : predecessors(Merge))
++            if (DT.dominates(Header, P))
++              Redirect.insert(P);
++          if (Redirect.empty())
++            continue;
++
++          // Nothing to do when this is the outermost construct and every edge
++          // into the block already comes from within it.
++          unsigned NumPreds = 0;
++          for ([[maybe_unused]] BasicBlock *P : predecessors(Merge))
++            ++NumPreds;
++          if (Idx == 0 && Redirect.size() == NumPreds)
++            continue;
++
++          BasicBlock *NewMerge
++              = BasicBlock::Create(F.getContext(), "merge.split", &F, Merge);
++          IRBuilder<> NewMergeBuilder(NewMerge);
++          Instruction *Branch = NewMergeBuilder.CreateBr(Merge);
++
++          for (PHINode &PN : make_early_inc_range(Merge->phis())) {
++            IRBuilder<> PhiBuilder(Branch);
++            PHINode *NewPN = PhiBuilder.CreatePHI(
++                PN.getType(), 0, PN.getName() + ".split");
++            for (int i = (int)PN.getNumIncomingValues() - 1; i >= 0; --i) {
++              BasicBlock *P = PN.getIncomingBlock(i);
++              if (Redirect.count(P) == 0)
++                continue;
++              NewPN->addIncoming(PN.getIncomingValue(i), P);
++              PN.removeIncomingValue(i);
++            }
++            PN.addIncoming(NewPN, NewMerge);
++          }
++
++          for (BasicBlock *P : Redirect)
++            redirectEdge(P, Merge, NewMerge);
++
++          MergeInstruction->setOperand(0, BlockAddress::get(&F, NewMerge));
++          Modified = Changed = true;
++          break; // The CFG changed: recompute before looking at the rest.
++        }
++        if (Changed)
++          break;
++      }
++      if (!Changed)
++        break;
++    }
++    return Modified;
++  }
++
++  // Points every edge |From| -> |Old| at |New| instead.
++  static void redirectEdge(BasicBlock *From, BasicBlock *Old,
++                           BasicBlock *New) {
++    Instruction *Term = From->getTerminator();
++    for (unsigned I = 0; I < Term->getNumSuccessors(); ++I)
++      if (Term->getSuccessor(I) == Old)
++        Term->setSuccessor(I, New);
++  }
++
++  // A merge block may end up designated by two constructs, which the validator
++  // rejects ("block is already a merge block for another header").  This is not
++  // rare: the divergent-DAG step hands every leftover region the exit node that
++  // already existed, so a switch and the selection around it come to share one.
++  // Give the second header a block of its own directly in front of the shared
++  // merge: every edge into the merge that comes from inside that construct is
++  // redirected there, and the values those edges carried are forwarded through
++  // phis, so the merge sees one edge where it saw several and nothing changes
++  // semantically.
++  bool splitSharedMergeBlocks(Function &F) {
++    bool Modified = false;
++
++    for (bool Again = true; Again;) {
++      Again = false;
++      DominatorTree DT(F);
++      DenseMap<BasicBlock *, SmallVector<BasicBlock *, 2>> Users;
++      for (BasicBlock &BB : F) {
++        for (Instruction &I : BB) {
++          auto *II = dyn_cast<IntrinsicInst>(&I);
++          if (II == nullptr)
++            continue;
++          if (II->getIntrinsicID() != Intrinsic::spv_loop_merge
++              && II->getIntrinsicID() != Intrinsic::spv_selection_merge)
++            continue;
++          auto *BA = dyn_cast<BlockAddress>(
++              II->getArgOperand(0)->stripPointerCasts());
++          if (BA == nullptr || BA->getFunction() != &F
++              || BA->getBasicBlock() == nullptr)
++            continue;
++          if (!is_contained(Users[BA->getBasicBlock()], &BB))
++            Users[BA->getBasicBlock()].push_back(&BB);
++        }
++      }
++
++      for (auto &KV : Users) {
++        BasicBlock *Merge = KV.first;
++        auto &Headers = KV.second;
++        if (Headers.size() < 2)
++          continue;
++        for (unsigned HIdx = 1; HIdx < Headers.size(); ++HIdx) {
++          BasicBlock *H = Headers[HIdx];
++          SmallVector<BasicBlock *, 8> Inside;
++          for (BasicBlock *P : predecessors(Merge))
++            if (P != Merge && DT.dominates(H, P))
++              Inside.push_back(P);
++          if (Inside.empty())
++            continue;
++
++          BasicBlock *Proxy = BasicBlock::Create(
++              F.getContext(), Merge->getName() + ".split", &F, Merge);
++          SmallVector<PHINode *, 4> NewPhis;
++          SmallVector<PHINode *, 4> OldPhis;
++          for (PHINode &PN : Merge->phis()) {
++            OldPhis.push_back(&PN);
++            NewPhis.push_back(
++                PHINode::Create(PN.getType(), Inside.size(), "", Proxy));
++          }
++          for (size_t I = 0; I < OldPhis.size(); ++I) {
++            for (BasicBlock *P : Inside) {
++              int Idx = OldPhis[I]->getBasicBlockIndex(P);
++              Value *V = Idx < 0 ? UndefValue::get(NewPhis[I]->getType())
++                                 : OldPhis[I]->getIncomingValue(Idx);
++              NewPhis[I]->addIncoming(V, P);
++            }
++            for (BasicBlock *P : Inside) {
++              int Idx = OldPhis[I]->getBasicBlockIndex(P);
++              if (Idx >= 0)
++                OldPhis[I]->removeIncomingValue(Idx, false);
++            }
++            OldPhis[I]->addIncoming(NewPhis[I], Proxy);
++          }
++          IRBuilder<>(Proxy).CreateBr(Merge);
++          for (BasicBlock *P : Inside)
++            redirectEdge(P, Merge, Proxy);
++
++          // Point the header's merge instruction at its own block.
++          for (Instruction &I : *H) {
++            auto *II = dyn_cast<IntrinsicInst>(&I);
++            if (II == nullptr)
++              continue;
++            auto *BA = dyn_cast<BlockAddress>(
++                II->getArgOperand(0)->stripPointerCasts());
++            if (BA == nullptr || BA->getBasicBlock() != Merge)
++              continue;
++            II->setArgOperand(
++                0, BlockAddress::get(&F, Proxy));
++          }
++          Modified = true;
++          Again = true;
++          break;
++        }
++        if (Again)
++          break;
++      }
++    }
++    return Modified;
++  }
++
++  // A cycle can survive step 1 when the blocks that form it were themselves
++  // produced by a later step: a loop's merge block can become the header of the
++  // next loop, and nothing ever described that one.  Vulkan refuses a cycle
++  // whose header carries no OpLoopMerge, so describe it here.  Only cycles with
++  // one entry, one exit edge and no phis in the header are handled, which is the
++  // shape these leftover cycles have; give the loop a single latch block and a
++  // single merge block so the construct is well formed.
++  bool addMissingLoopMerges(Function &F) {
++    SmallVector<std::vector<BasicBlock *>, 8> Cycles;
++    for (auto It = scc_begin(&F); !It.isAtEnd(); ++It) {
++      const std::vector<BasicBlock *> &SCC = *It;
++      bool IsCycle = SCC.size() > 1;
++      if (!IsCycle && !SCC.empty())
++        for (BasicBlock *Succ : successors(SCC.front()))
++          IsCycle |= Succ == SCC.front();
++      if (IsCycle)
++        Cycles.push_back(SCC);
++    }
++
++    // A cycle nested inside another one is never described by the walk above:
++    // the whole strongly connected component is described once, at the block
++    // that has predecessors outside it, yet SPIR-V wants the target of every
++    // back edge to be the header of a loop construct.  A nested header is a
++    // block that dominates one of its own predecessors, so take the natural
++    // body of each of those and describe it as a loop of its own.  Innermost
++    // first: describing a body does not move the blocks the outer one owns,
++    // but it does rewrite the edges between them, and the outer merge is split
++    // off afterwards.
++    {
++      DominatorTree DT(F);
++      SmallVector<std::vector<BasicBlock *>, 8> Nested;
++      for (BasicBlock &BB : F) {
++        if (hasLoopMergeInstruction(BB))
++          continue;
++        bool IsHeader = false;
++        for (BasicBlock *Pred : predecessors(&BB))
++          IsHeader |= Pred != &BB && DT.dominates(&BB, Pred);
++        if (!IsHeader)
++          continue;
++        SmallPtrSet<BasicBlock *, 32> Body;
++        SmallVector<BasicBlock *, 64> Worklist;
++        Body.insert(&BB);
++        for (BasicBlock *Pred : predecessors(&BB))
++          if (Pred != &BB && DT.dominates(&BB, Pred))
++            Worklist.push_back(Pred);
++        while (!Worklist.empty()) {
++          BasicBlock *Cur = Worklist.pop_back_val();
++          if (Cur == &BB || !Body.insert(Cur).second)
++            continue;
++          for (BasicBlock *Pred : predecessors(Cur))
++            if (DT.dominates(&BB, Pred))
++              Worklist.push_back(Pred);
++        }
++        // The body may contain constructs of its own -- an inner loop keeps its
++        // own header and merge -- that is not a reason to leave this cycle
++        // undescribed, which is what a back edge into it would be refused for.
++        Nested.push_back(std::vector<BasicBlock *>(Body.begin(), Body.end()));
++      }
++      llvm::sort(Nested, [](const std::vector<BasicBlock *> &A,
++                            const std::vector<BasicBlock *> &B) {
++        return A.size() < B.size();
++      });
++      for (auto &Body : Nested)
++        Cycles.push_back(std::move(Body));
++    }
++
++    bool Modified = false;
++    for (const std::vector<BasicBlock *> &SCC : Cycles) {
++      SmallPtrSet<BasicBlock *, 32> In;
++      for (BasicBlock *BB : SCC)
++        In.insert(BB);
++
++      SmallPtrSet<BasicBlock *, 4> Entries;
++      for (BasicBlock *BB : SCC)
++        for (BasicBlock *Pred : predecessors(BB))
++          if (!In.contains(Pred))
++            Entries.insert(BB);
++      bool Trace = getenv("OSL_SPIRV_STRUCT_TRACE") != nullptr;
++      if (Trace) {
++        unsigned ExitEdges = 0;
++        for (BasicBlock *BB : SCC)
++          for (BasicBlock *Succ : successors(BB))
++            if (!In.contains(Succ))
++              ++ExitEdges;
++        errs() << "[struct] cycle size=" << SCC.size()
++               << " entries=" << Entries.size() << " exits=" << ExitEdges
++               << " phi=" << (!SCC.front()->empty()
++                              && isa<PHINode>(SCC.front()->front()))
++               << " first=" << SCC.front()->getName() << "\n";
++      }
++      if (Entries.size() != 1) {
++        if (Trace) {
++          errs() << "[struct]   skip: " << Entries.size() << " entries:";
++          for (BasicBlock *E : Entries)
++            errs() << " " << E->getName();
++          errs() << "\n";
++        }
++        continue;
++      }
++      BasicBlock *Header = *Entries.begin();
++      if (Trace)
++        errs() << "[struct]   header=" << Header->getName() << "\n";
++      bool HasLoopMerge = false;
++      bool HasSelection = false;
++      for (Instruction &I : *Header) {
++        auto *II = dyn_cast<IntrinsicInst>(&I);
++        if (II == nullptr)
++          continue;
++        HasLoopMerge |= II->getIntrinsicID() == Intrinsic::spv_loop_merge;
++        HasSelection |= II->getIntrinsicID() == Intrinsic::spv_selection_merge;
++      }
++      // An OpSelectionMerge does not make the cycle a loop, and is no reason to
++      // leave the cycle undescribed: it only means the header has to be split,
++      // because a block can carry one merge instruction and the back edges have
++      // to reach the block carrying the loop merge.
++      if (HasLoopMerge) {
++        if (Trace)
++          errs() << "[struct]   skip: header already has a loop merge\n";
++        continue;
++      }
++
++      SmallVector<std::pair<BasicBlock *, BasicBlock *>, 4> Exits;
++      for (BasicBlock *BB : SCC)
++        for (BasicBlock *Succ : successors(BB))
++          if (!In.contains(Succ))
++            Exits.push_back({BB, Succ});
++      if (Exits.size() != 1) {
++        if (Trace)
++          errs() << "[struct]   skip: " << Exits.size() << " exit edges from "
++                 << Header->getName() << "\n";
++        continue;
++      }
++
++      SmallVector<BasicBlock *, 4> Latches;
++      for (BasicBlock *BB : SCC)
++        for (BasicBlock *Succ : successors(BB))
++          if (Succ == Header)
++            Latches.push_back(BB);
++      if (Latches.empty())
++        continue;
++      if (Trace)
++        errs() << "[struct]   describe header=" << Header->getName()
++               << " size=" << SCC.size() << " latches=" << Latches.size()
++               << "\n";
++
++      BasicBlock *LoopHeader = Header;
++      if (HasSelection) {
++        // A fresh header in front of the one holding the selection merge, with
++        // the loop variables moved up into it.  Header then sees a single
++        // predecessor, so its values are dominated and stay valid.
++        LoopHeader = BasicBlock::Create(F.getContext(),
++            Header->getName() + ".loop.header", &F, Header);
++        for (PHINode &PN : make_early_inc_range(Header->phis())) {
++          PN.removeFromParent();
++          PN.insertInto(LoopHeader, LoopHeader->end());
++        }
++        IRBuilder<>(LoopHeader).CreateBr(Header);
++      }
++
++      // All the latches funnel through one continue block, which is where the
++      // loop variables are merged for the header.  This has to come with phis of
++      // its own: the values the header takes from the latches are defined in
++      // blocks that do not dominate the continue block.
++      BasicBlock *Continue = BasicBlock::Create(F.getContext(),
++          Header->getName() + ".loop.continue", &F, LoopHeader);
++      for (PHINode &PN : LoopHeader->phis()) {
++        auto *CP = PHINode::Create(PN.getType(), Latches.size(), "", Continue);
++        for (BasicBlock *L : Latches)
++          CP->addIncoming(PN.getIncomingValueForBlock(L), L);
++        for (int I = (int)PN.getNumIncomingValues() - 1; I >= 0; --I)
++          if (is_contained(Latches, PN.getIncomingBlock(I)))
++            PN.removeIncomingValue(I, false);
++        PN.addIncoming(CP, Continue);
++      }
++      for (BasicBlock *L : Latches)
++        redirectEdge(L, Header, Continue);
++      IRBuilder<>(Continue).CreateBr(LoopHeader);
++
++      // The dominator tree has to be rebuilt: the header was split, a continue
++      // block was added and the back edges moved.
++      DominatorTree DT(F);
++      BasicBlock *ExitTarget = Exits.front().second;
++      BasicBlock *Merge = SplitBlockPredecessors(
++          ExitTarget, {Exits.front().first}, ".loop.merge", &DT);
++
++      IRBuilder<> Builder(LoopHeader->getTerminator());
++      SmallVector<Value *, 3> Args
++          = {BlockAddress::get(&F, Merge), BlockAddress::get(&F, Continue),
++             ConstantInt::get(Builder.getInt32Ty(), 0)};
++      Builder.CreateIntrinsic(Intrinsic::spv_loop_merge, {Args});
++      Modified = true;
++    }
++    return Modified;
++  }
++
++  // A *selection* header may only end in OpBranchConditional or OpSwitch, so a
++  // selection merge left in front of a straight jump needs a conditional
++  // terminator.  A loop header has no such requirement: OpLoopMerge is valid in
++  // front of a plain OpBranch, and giving it a conditional one is worse than
++  // useless -- the two identical targets make the construct unstructurable, and
++  // the validator rejects it with "Selection must be structured".  So only
++  // selection merges are repaired here.
++  //
++  // Such a block gets a conditional terminator -- true to a proxy block that
++  // jumps where the original branch went, false straight there.
++  bool fixMergeBranchTerminators(Function &F) {
++    bool Modified = false;
++    SmallVector<BasicBlock *, 8> Worklist;
++    for (BasicBlock &BB : F) {
++      bool HasMerge = false;
++      for (Instruction &I : BB) {
++        auto *II = dyn_cast<IntrinsicInst>(&I);
++        if (II && II->getIntrinsicID() == Intrinsic::spv_selection_merge) {
++          HasMerge = true;
++          break;
++        }
++      }
++      if (!HasMerge || hasLoopMergeInstruction(BB))
++        continue;
++      Instruction *T = BB.getTerminator();
++      if (T && T->getNumSuccessors() == 1)
++        Worklist.push_back(&BB);
++    }
++
++    for (BasicBlock *BB : Worklist) {
++      Instruction *T = BB->getTerminator();
++      BasicBlock *Target = T->getSuccessor(0);
++      BasicBlock *Proxy = BasicBlock::Create(F.getContext(),
++          BB->getName() + ".merge.br", &F, BB->getNextNode());
++
++      // The proxy is a new predecessor of Target, so its phis need an entry for
++      // that edge carrying what the original edge carried.
++      for (PHINode &PN : Target->phis())
++        for (unsigned I = 0; I < PN.getNumIncomingValues(); ++I)
++          if (PN.getIncomingBlock(I) == BB) {
++            PN.addIncoming(PN.getIncomingValue(I), Proxy);
++            break;
++          }
++
++      IRBuilder<> Builder(T);
++      Builder.CreateCondBr(Builder.getTrue(), Proxy, Target);
++      IRBuilder<>(Proxy).CreateBr(Target);
++      T->eraseFromParent();
++      Modified = true;
++    }
++    return Modified;
++  }
++
++  // A selection header with one arm going to an empty block that only dies
++  // describes a single path: taking the dead arm is undefined behaviour, so
++  // the header is equivalent to a plain jump to the other arm.  The divergent
++  // block handling above leaves these behind, and they are not harmless --
++  // wrapping a switch in one of them makes two nested constructs designate the
++  // same merge block, which SPIR-V forbids ("block is already a merge block for
++  // another header").  Dropping the branch removes the extra construct and
++  // leaves every defined execution exactly as it was.
++  bool removeDyingSelections(Function &F) {
++    SmallVector<BasicBlock *, 8> Worklist;
++    for (BasicBlock &BB : F) {
++      auto *BI = dyn_cast<CondBrInst>(BB.getTerminator());
++      if (BI == nullptr || hasLoopMergeInstruction(BB))
++        continue;
++      // Only a construct header: its merge instruction is what we are here to
++      // drop, and a plain conditional branch elsewhere is somebody else's shape.
++      bool IsSelectionHeader = false;
++      for (Instruction &I : BB) {
++        auto *II = dyn_cast<IntrinsicInst>(&I);
++        if (II && II->getIntrinsicID() == Intrinsic::spv_selection_merge) {
++          IsSelectionHeader = true;
++          break;
++        }
++      }
++      if (!IsSelectionHeader)
++        continue;
++      BasicBlock *Arm0 = BI->getSuccessor(0);
++      BasicBlock *Arm1 = BI->getSuccessor(1);
++      bool Dead0 = Arm0 != Arm1 && Arm0->size() == 1 &&
++                   isa<UnreachableInst>(Arm0->getTerminator());
++      bool Dead1 = Arm0 != Arm1 && Arm1->size() == 1 &&
++                   isa<UnreachableInst>(Arm1->getTerminator());
++      if (Dead0 == Dead1)
++        continue;
++      Worklist.push_back(&BB);
++    }
++
++    bool Modified = false;
++    for (BasicBlock *BB : Worklist) {
++      auto *BI = cast<CondBrInst>(BB->getTerminator());
++      BasicBlock *Arm0 = BI->getSuccessor(0);
++      BasicBlock *Arm1 = BI->getSuccessor(1);
++      BasicBlock *Live = Arm0->size() == 1 && isa<UnreachableInst>(
++                                                  Arm0->getTerminator())
++                             ? Arm1
++                             : Arm0;
++
++      SmallVector<Instruction *, 2> Merges;
++      for (Instruction &I : *BB)
++        if (isMergeInstruction(&I))
++          Merges.push_back(&I);
++      for (Instruction *I : Merges)
++        I->eraseFromParent();
++
++      IRBuilder<>(BI).CreateBr(Live);
++      BI->eraseFromParent();
++      Modified = true;
++    }
++    return Modified;
++  }
++
++  // A block ending in OpSwitch must be preceded by an OpSelectionMerge, and so
++  // must a block that is the merge point of another construct and branches two
++  // ways: the validator calls either one "Selection must be structured".  Both
++  // happen when a block carrying a merge gets split.  The merge the block wants
++  // is the point every path reaches -- its immediate post-dominator -- but only
++  // when the block dominates it and the region in between leaves only through
++  // it.
++  bool addMissingSelectionMerges(Function &F) {
++    SmallPtrSet<BasicBlock *, 32> MergeBlocks;
++    for (BasicBlock &BB : F)
++      for (Instruction &I : BB)
++        if (BasicBlock *MB = getDesignatedMergeBlock(&I))
++          MergeBlocks.insert(MB);
++
++    SmallVector<BasicBlock *, 8> Worklist;
++    for (BasicBlock &BB : F) {
++      Instruction *T = BB.getTerminator();
++      bool IsSwitch = isa_and_nonnull<SwitchInst>(T);
++      bool IsBranch = isa_and_nonnull<CondBrInst>(T);
++      if (!IsSwitch && !IsBranch)
++        continue;
++      if (!IsSwitch && !MergeBlocks.contains(&BB))
++        continue;
++      bool HasMerge = false;
++      for (Instruction &I : BB)
++        if (isMergeInstruction(&I)) {
++          HasMerge = true;
++          break;
++        }
++      if (!HasMerge)
++        Worklist.push_back(&BB);
++    }
++    if (Worklist.empty())
++      return false;
++
++    bool Modified = false;
++    DominatorTree DT(F);
++    PostDominatorTree PDT(F);
++    for (BasicBlock *BB : Worklist) {
++      DomTreeNode *Node = PDT.getNode(BB);
++      DomTreeNode *IDom = Node ? Node->getIDom() : nullptr;
++      BasicBlock *Join = IDom ? IDom->getBlock() : nullptr;
++      DomTreeNode *FwdNode = DT.getNode(BB);
++      const bool Trace = getenv("OSL_SPIRV_STRUCT_TRACE") != nullptr;
++      if (Trace)
++        errs() << "[select-merge] " << BB->getName() << " join="
++               << (Join ? Join->getName() : "none") << " dom="
++               << (Join && DT.dominates(BB, Join)) << " inMergeSet="
++               << (Join && MergeBlocks.contains(Join)) << "\n";
++      if (Join == nullptr || Join == BB || FwdNode == nullptr ||
++          !DT.dominates(BB, Join))
++        continue;
++
++      bool Ok = true;
++      for (DomTreeNode *N : depth_first(FwdNode)) {
++        BasicBlock *B = N->getBlock();
++        if (B == Join || DT.dominates(Join, B))
++          continue;
++        for (BasicBlock *S : successors(B)) {
++          if (S == Join)
++            continue;
++          if (!DT.dominates(BB, S) || DT.dominates(Join, S)) {
++            if (Trace)
++              errs() << "[select-merge]   reject at " << B->getName()
++                     << " -> " << S->getName() << "\n";
++            Ok = false;
++            break;
++          }
++        }
++        if (!Ok)
++          break;
++      }
++      if (!Ok)
++        continue;
++
++      IRBuilder<> Builder(BB->getTerminator());
++      createOpSelectMerge(&Builder, BlockAddress::get(&F, Join));
++      Modified = true;
++    }
++    return Modified;
++  }
++
++  // Nearest block that post-dominates both A and B, i.e. where two arms meet
++  // again, or nullptr if they never do.
++  static BasicBlock *nearestCommonPostDominator(BasicBlock *A, BasicBlock *B,
++                                                PostDominatorTree &PDT) {
++    DomTreeNode *NA = PDT.getNode(A);
++    DomTreeNode *NB = PDT.getNode(B);
++    if (NA == nullptr || NB == nullptr)
++      return nullptr;
++
++    SmallPtrSet<BasicBlock *, 16> Ancestors;
++    for (DomTreeNode *N = NA; N != nullptr; N = N->getIDom())
++      Ancestors.insert(N->getBlock());
++    for (DomTreeNode *N = NB; N != nullptr; N = N->getIDom())
++      if (Ancestors.contains(N->getBlock()))
++        return N->getBlock();
++    return nullptr;
++  }
++
++  // A construct is given the merge it needed when it was built, which after the
++  // repairs above is often past the point where its arms actually meet again:
++  // the block that joins them is reached from the other constructs of the
++  // region as well, so it carries several predecessor paths and the validator
++  // refuses a merge that the header does not dominate ("the selection construct
++  // does not structurally dominate the merge block").  Pull every selection
++  // merge back to its point of reconvergence -- the immediate post-dominator of
++  // the header's successors -- which is what the arms meet at first.
++  bool shrinkMergesToReconvergence(Function &F) {
++    bool Modified = false;
++    DominatorTree DT(F);
++    PostDominatorTree PDT(F);
++    const bool Trace = getenv("OSL_SPIRV_STRUCT_TRACE") != nullptr;
++
++    for (BasicBlock &BB : F) {
++      // Loops are left alone: a loop merge is fixed by the back edge, not by
++      // where the body happens to join up again.
++      Instruction *MergeInst = nullptr;
++      for (Instruction &I : BB)
++        if (isMergeInstruction(&I) && getDesignatedContinueBlock(&I) == nullptr) {
++          MergeInst = &I;
++          break;
++        }
++      if (MergeInst == nullptr)
++        continue;
++
++      BasicBlock *Old = getDesignatedMergeBlock(MergeInst);
++      if (Old == nullptr || Old == &BB)
++        continue;
++
++      BasicBlock *Join = nullptr;
++      bool Ambiguous = false;
++      for (BasicBlock *S : successors(&BB)) {
++        if (Join == nullptr) {
++          Join = S;
++          continue;
++        }
++        Join = nearestCommonPostDominator(Join, S, PDT);
++        if (Join == nullptr) {
++          Ambiguous = true;
++          break;
++        }
++      }
++      if (Ambiguous || Join == nullptr || Join == &BB || Join == Old ||
++          !DT.dominates(&BB, Join) || !PDT.dominates(Old, Join)) {
++        if (Trace)
++          errs() << "[shrink] keep " << BB.getName() << " merge="
++                 << Old->getName() << " join="
++                 << (Join != nullptr ? Join->getName() : "none") << "\n";
++        continue;
++      }
++
++      if (Trace)
++        errs() << "[shrink] " << BB.getName() << " merge " << Old->getName()
++               << " -> " << Join->getName() << "\n";
++      MergeInst->setOperand(0, BlockAddress::get(&F, Join));
++      Modified = true;
++    }
++    return Modified;
++  }
++
++  // Lays the blocks out so that the module only ever branches backwards along a
++  // loop's own back edge.  The validator infers "back edge" from the block
++  // order, and allows one only when the target is a loop header, so every other
++  // edge -- a break to a loop's merge block in particular -- has to point
++  // forward.  Reverse post-order is not enough for that: a merge block reached
++  // by a break from the top of the loop body gets finished first, which puts it
++  // ahead of the rest of the body.  Instead take the dominator tree, drop the
++  // real back edges (an edge into a block that dominates its source) and
++  // topologically sort what is left, keeping the existing order to break ties.
++  bool orderBlocksForEmission(Function &F) {
++    DominatorTree DT(F);
++
++    std::vector<BasicBlock *> Orig;
++    Orig.reserve(F.size());
++    for (BasicBlock &BB : F)
++      Orig.push_back(&BB);
++
++    DenseMap<BasicBlock *, unsigned> Index;
++    for (unsigned I = 0; I < Orig.size(); ++I)
++      Index[Orig[I]] = I;
++
++    DenseMap<BasicBlock *, unsigned> InDeg;
++    for (BasicBlock *BB : Orig)
++      InDeg[BB] = 0;
++    for (BasicBlock *BB : Orig)
++      for (BasicBlock *Succ : successors(BB))
++        if (!DT.dominates(Succ, BB))
++          ++InDeg[Succ];
++
++    std::priority_queue<std::pair<unsigned, BasicBlock *>,
++                        std::vector<std::pair<unsigned, BasicBlock *>>,
++                        std::greater<>>
++        Ready;
++    for (BasicBlock *BB : Orig)
++      if (InDeg[BB] == 0)
++        Ready.push({Index[BB], BB});
++
++    std::vector<BasicBlock *> FinalOrder;
++    FinalOrder.reserve(Orig.size());
++    SmallPtrSet<BasicBlock *, 32> Placed;
++    while (!Ready.empty()) {
++      BasicBlock *BB = Ready.top().second;
++      Ready.pop();
++      FinalOrder.push_back(BB);
++      Placed.insert(BB);
++      for (BasicBlock *Succ : successors(BB))
++        if (!DT.dominates(Succ, BB) && --InDeg[Succ] == 0)
++          Ready.push({Index[Succ], Succ});
++    }
++    // Blocks left over belong to a cycle that survives the back edge removal (an
++    // irreducible region); keep them where they were.
++    for (BasicBlock *BB : Orig)
++      if (!Placed.count(BB))
++        FinalOrder.push_back(BB);
++
++    if (FinalOrder == Orig)
++      return false;
++    for (BasicBlock *BB : FinalOrder)
++      F.splice(F.end(), &F, BB->getIterator());
++    return true;
++  }
++
+ public:
+   SPIRVStructurizerImpl(LoopInfo &LI, ConvergenceRegionInfo &RegionInfo)
+       : LI(LI), RegionInfo(RegionInfo) {}
+@@ -1087,8 +1845,92 @@ public:
+     // branches with 1 or 2 returning edges. Adding a header for those.
+     Modified |= addHeaderToRemainingDivergentDAG(F);
+ 
++    // The steps below are this port's own fix-ups over what the structurizer
++    // above produces.  OSL_SPIRV_NO_EXTRA turns them off, which is how we tell
++    // a problem of the new IR shape from a problem of our scaffolding.
++    const bool Extra = getenv("OSL_SPIRV_NO_EXTRA") == nullptr;
++    // Per-step switches, so a remaining structural complaint can be traced to
++    // the repair that caused it instead of to the pile as a whole.
++    auto On = [](const char *Name) { return getenv(Name) == nullptr; };
++    if (Extra) {
++    // STEP 9: sort basic blocks to match both the LLVM & SPIR-V requirements.
++    // STEP 8.5: If two constructs ended up sharing one merge block, give each
++    // of them its own.  The validator rejects a block that is the merge point
++    // of two constructs, and a shared exit is exactly what restructuring a
++    // switch and a selection that leave a loop through the same block produces.
++    Modified |= fixMergeBlocks(F);
++
++    // STEP 8.6: cycles the earlier steps created are still undescribed loops.
++    if (On("OSL_SPIRV_NO_LOOPMERGES"))
++      Modified |= addMissingLoopMerges(F);
++
++    // STEP 8.7: a merge instruction has to be followed by OpBranchConditional
++    // or OpSwitch, and the block splitting above happily leaves one in front of
++    // a straight jump (a block that had both a loop and a selection merge keeps
++    // the loop merge and branches into the block that has the switch).  Give
++    // those blocks the conditional terminator the validator wants.
++    if (On("OSL_SPIRV_NO_FIXMERGEBR"))
++      Modified |= fixMergeBranchTerminators(F);
++
++    // STEP 8.8: a switch left without its merge instruction by the splitting
++    // above gets one back, designating the point all its cases reach.
++    if (On("OSL_SPIRV_NO_SELMERGES"))
++      Modified |= addMissingSelectionMerges(F);
++
++    // STEP 8.9: with the shared merges above settled, the dying selections
++    // left over from divergent-block handling only add constructs, so drop them.
++    if (On("OSL_SPIRV_NO_DYING"))
++      Modified |= removeDyingSelections(F);
++
++    // STEP 8.10: the merges the steps above settled are the blocks the arms
++    // reached before the splitting; move each of them back to where the arms
++    // meet now.
++    if (On("OSL_SPIRV_NO_SHRINK"))
++      Modified |= shrinkMergesToReconvergence(F);
++
+     // STEP 9: sort basic blocks to match both the LLVM & SPIR-V requirements.
+     Modified |= sortBlocks(F);
++    Modified |= orderBlocksForEmission(F);
++    } else {
++      Modified |= sortBlocks(F);
++    }
++
++    // Whatever produced the CFG, a cycle whose header carries no OpLoopMerge is
++    // refused ("back-edges can only be formed between a block and a loop
++    // header"), so describe those cycles.  This is not scaffolding: it is the
++    // step 1 of the pipeline that the later rewrites invalidate.
++    //
++    // Each of these repairs can leave behind exactly the shape another one
++    // handles -- a split header is a new cycle, a new merge block is a new
++    // divergence -- so they are run to a fixed point rather than once.
++    for (unsigned Iter = 0; Iter < 6; ++Iter) {
++      bool Changed = false;
++      if (On("OSL_SPIRV_NO_LOOPMERGES"))
++        Changed |= addMissingLoopMerges(F);
++      if (On("OSL_SPIRV_NO_FIXMERGEBR"))
++        Changed |= fixMergeBranchTerminators(F);
++      if (On("OSL_SPIRV_NO_SELMERGES"))
++        Changed |= addMissingSelectionMerges(F);
++      if (On("OSL_SPIRV_NO_DYING"))
++        Changed |= removeDyingSelections(F);
++      if (On("OSL_SPIRV_NO_SPLIT"))
++        Changed |= splitSharedMergeBlocks(F);
++      if (On("OSL_SPIRV_NO_SHRINK"))
++        Changed |= shrinkMergesToReconvergence(F);
++      if (!Changed)
++        break;
++      Modified = true;
++      Modified |= sortBlocks(F);
++      Modified |= orderBlocksForEmission(F);
++    }
++
++    if (const char *Dir = getenv("OSL_SPIRV_DUMP_STRUCT")) {
++      std::error_code EC;
++      std::string Path = std::string(Dir) + "/" + F.getName().str() + ".ll";
++      raw_fd_ostream OS(Path, EC, llvm::sys::fs::OF_Text);
++      if (!EC)
++        F.print(OS);
++    }
+ 
+     return Modified;
+   }
+diff --git a/llvm/lib/Target/SPIRV/SPIRVUtils.cpp b/llvm/lib/Target/SPIRV/SPIRVUtils.cpp
+index e38101d..e2b5793 100644
+--- a/llvm/lib/Target/SPIRV/SPIRVUtils.cpp
++++ b/llvm/lib/Target/SPIRV/SPIRVUtils.cpp
+@@ -400,6 +400,8 @@ addressSpaceToStorageClass(unsigned AddrSpace, const SPIRVSubtarget &STI) {
+     return SPIRV::StorageClass::Uniform;
+   case SPIRVAS::PushConstant:
+     return SPIRV::StorageClass::PushConstant;
++  case SPIRVAS::PhysicalStorageBuffer:
++    return SPIRV::StorageClass::PhysicalStorageBufferEXT;
+   default:
+     report_fatal_error("Unknown address space");
+   }
+@@ -753,6 +755,17 @@ size_t PartialOrderingVisitor::GetNodeRank(BasicBlock *BB) const {
+   return result;
+ }
+ 
++size_t PartialOrderingVisitor::GetNodeRankRelaxed(BasicBlock *BB) const {
++  size_t Result = 0;
++  for (BasicBlock *P : predecessors(BB)) {
++    auto It = BlockToOrder.find(P);
++    if (It == BlockToOrder.end())
++      continue;
++    Result = std::max(Result, It->second.Rank + 1);
++  }
++  return Result;
++}
++
+ size_t PartialOrderingVisitor::visit(BasicBlock *BB, size_t Unused) {
+   ToVisit.push(BB);
+   Queued.insert(BB);
+@@ -762,17 +775,28 @@ size_t PartialOrderingVisitor::visit(BasicBlock *BB, size_t Unused) {
+     BasicBlock *BB = ToVisit.front();
+     ToVisit.pop();
+ 
++    size_t Rank = 0;
+     if (!CanBeVisited(BB)) {
+       ToVisit.push(BB);
+-      if (QueueIndex >= ToVisit.size())
+-        llvm::report_fatal_error(
+-            "No valid candidate in the queue. Is the graph reducible?");
+-      QueueIndex++;
+-      continue;
++      if (QueueIndex >= ToVisit.size()) {
++        // The partial order cannot be satisfied: this happens when a block has
++        // a predecessor that is not reachable through the dominance-respecting
++        // walk, e.g. an edge entering a loop body from a sibling region.  Being
++        // unable to order is not fatal -- the order only feeds merge
++        // instruction sorting and block placement -- so accept the block with
++        // the rank of whichever predecessors have already been placed.  The
++        // previous behaviour aborted the whole compile with "Is the graph
++        // reducible?".
++        Rank = GetNodeRankRelaxed(BB);
++      } else {
++        QueueIndex++;
++        continue;
++      }
++    } else {
++      Rank = GetNodeRank(BB);
+     }
+ 
+     QueueIndex = 0;
+-    size_t Rank = GetNodeRank(BB);
+     OrderInfo Info = {Rank, BlockToOrder.size()};
+     BlockToOrder.try_emplace(BB, Info);
+ 
+diff --git a/llvm/lib/Target/SPIRV/SPIRVUtils.h b/llvm/lib/Target/SPIRV/SPIRVUtils.h
+index 4724e26..7f36eb8 100644
+--- a/llvm/lib/Target/SPIRV/SPIRVUtils.h
++++ b/llvm/lib/Target/SPIRV/SPIRVUtils.h
+@@ -99,6 +99,12 @@ class PartialOrderingVisitor {
+ public:
+   size_t GetNodeRank(BasicBlock *BB) const;
+ 
++  // Rank of a block whose predecessors are not all placed yet.  Used when the
++  // partial order cannot be satisfied at all: it takes the rank of whichever
++  // predecessors are already ordered, so the visit can still make progress
++  // instead of aborting the compile.
++  size_t GetNodeRankRelaxed(BasicBlock *BB) const;
++
+   // Build the visitor to operate on the function F.
+   PartialOrderingVisitor(Function &F);
+ 
+@@ -265,6 +271,8 @@ storageClassToAddressSpace(SPIRV::StorageClass::StorageClass SC) {
+     return SPIRVAS::Uniform;
+   case SPIRV::StorageClass::PushConstant:
+     return SPIRVAS::PushConstant;
++  case SPIRV::StorageClass::PhysicalStorageBufferEXT:
++    return SPIRVAS::PhysicalStorageBuffer;
+   default:
+     report_fatal_error("Unable to get address space id");
+   }

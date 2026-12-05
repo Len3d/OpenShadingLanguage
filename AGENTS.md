@@ -65,6 +65,16 @@ ctest --test-dir build -R <pattern> --output-on-failure
 
 By default, builds into `./build` and installs into `./dist`.
 
+## Vulkan SPIR-V backend requires patched LLVM
+
+The Vulkan path emits Vulkan-flavor SPIR-V through LLVM's own SPIR-V backend,
+which needs changes that are not upstream. They are kept in
+`llvm-patches/llvm-vulkan-spirv.patch` with instructions and a per-file
+rationale in `llvm-patches/README.md`; apply it to LLVM at the commit named
+there before configuring with `LLVM_DIR`. Building against stock LLVM fails at
+SPIR-V emission, not at configure time, so check this first when a Vulkan-only
+test fails with "Unable to meet SPIR-V requirements" or a validation error.
+
 ## Testsuite notes
 
 - Test output lands in `build/testsuite/<testname>/`; references in
