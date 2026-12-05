@@ -6490,7 +6490,6 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
 
     if (!r.active)
         return;
-
     // Resume the per-sample sampler where the generation pass left it.
     Sampler sampler;
     sampler.seed  = r.seed;
