@@ -2988,6 +2988,42 @@ static bool has_loop_with_side_entry (llvm::Function& F)
 }
 
 
+/// True when an edge leaves a loop and lands on the block that closes a loop
+/// enclosing it -- a multi-level `continue`, as the wavefront shading body
+/// writes them (`if (...) { s = N; continue; }` with the `continue` belonging
+/// to an outer loop).  SPIR-V has no form for it: a back edge may only target
+/// the loop header, so the validator rejects the edge no matter which merges
+/// the structurizer picks ("block ... branches to the loop construct, but not
+/// to the loop header").  Such a function is lowered to a state machine
+/// instead.  A multi-level `break` is not included: its target is the merge of
+/// the constructs it leaves, which can be shared and is then describable.
+static bool has_cross_level_loop_edge (llvm::Function& F)
+{
+    using namespace llvm;
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    for (Loop* L : LI.getLoopsInPreorder()) {
+        for (BasicBlock* BB : L->blocks()) {
+            for (BasicBlock* S : successors(BB)) {
+                if (L->contains(S))
+                    continue;
+                for (Loop* Outer = L->getParentLoop(); Outer;
+                     Outer = Outer->getParentLoop()) {
+                    if (!Outer->contains(S))
+                        continue;
+                    SmallVector<BasicBlock*, 4> Latches;
+                    Outer->getLoopLatches(Latches);
+                    for (BasicBlock* Latch : Latches)
+                        if (Latch == S)
+                            return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+
 /// True when @p BB already carries a merge instruction of either kind.
 static bool has_spv_merge (llvm::BasicBlock& BB)
 {
@@ -3174,7 +3210,8 @@ static int flatten_to_dispatcher (llvm::Module& M)
         }
         if (!force && !nameHit && !has_irreducible_cycles(F)
             && !has_loop_exiting_into_loop_header(F)
-            && !has_loop_with_side_entry(F)) {
+            && !has_loop_with_side_entry(F)
+            && !has_cross_level_loop_edge(F)) {
             if (getenv("OSL_VULKAN_LLVM_FLATTEN_TRACE"))
                 fprintf(stderr, "[flatten] keep %s (reducible)\n",
                         F.getName().str().c_str());
