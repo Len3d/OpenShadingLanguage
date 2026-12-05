@@ -28,6 +28,7 @@
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/Scalar/StructurizeCFG.h>
+#include <llvm/Transforms/Utils/LowerSwitch.h>
 
 #include <OSL/oslconfig.h>
 
@@ -1410,6 +1411,34 @@ vulkan_compile_ir_via_llvm (const std::string& ir_text,
     // backend's own layout, and a mismatched one is a fatal error inside
     // MachineFunction setup.
     M->setDataLayout(TM->createDataLayout());
+
+    // A `switch` is the one construct the structurizer cannot always describe:
+    // when a case's exit edge is also a loop's back edge, it builds a single
+    // exit node and then branches back into it, which Vulkan rejects --
+    // spirv-val says "back-edges can only be formed between a block and a loop
+    // header", and the driver compiles the wreckage anyway, which is where the
+    // grey frames and the lost devices came from.  Lowering every switch to a
+    // compare chain first leaves the structurizer with nothing but diamonds and
+    // loops, and the two closures a material picks per sample cost a handful of
+    // compares.  Set `_NO_LOWER_SWITCH` to get the old shape back for an A/B.
+    if (!getenv("OSL_VULKAN_LLVM_NO_LOWER_SWITCH")) {
+        llvm::PassBuilder PB(M->getContext(), TM.get());
+        llvm::LoopAnalysisManager LAM;
+        llvm::FunctionAnalysisManager FAM;
+        llvm::CGSCCAnalysisManager CGAM;
+        llvm::ModuleAnalysisManager MAM;
+        PB.registerModuleAnalyses(MAM);
+        PB.registerCGSCCAnalyses(CGAM);
+        PB.registerFunctionAnalyses(FAM);
+        PB.registerLoopAnalyses(LAM);
+        PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+        for (llvm::Function& F : *M) {
+            if (F.isDeclaration())
+                continue;
+            llvm::LowerSwitchPass ls_pass;
+            ls_pass.run(F, FAM);
+        }
+    }
 
     // The SPIR-V structurizer only merges a branch when the CFG around it is
     // already in the shape it expects, and silently leaves the rest bare, which
