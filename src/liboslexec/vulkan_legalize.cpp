@@ -68,6 +68,18 @@ const char* kSpirv64DataLayout
     = "e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-"
       "v512:512-v1024:1024-n8:16:32:64-G1";
 
+/// Does this function name name a body that is entered with the whole storage
+/// buffer rather than a ShadeBlock of its own?
+///
+/// Everything a dispatch enters with `base` is: the `osl_vk_wave_...` passes,
+/// the per-material shading entries, and `wave_shade_body`, which derives its
+/// pixel's arena from `base` itself.  Those are the bodies whose first argument
+/// must not be mistaken for a per-invocation arena.
+static bool is_kernel_function (llvm::StringRef name)
+{
+    return name.contains("osl_vk_wave_") || name.contains("wave_shade_body");
+}
+
 class Retyper {
 public:
     explicit Retyper(llvm::Module& mod) : M(mod), m_ctx(mod.getContext()) {}
@@ -96,12 +108,17 @@ private:
     /// arena global itself.
     llvm::Value* arenaBase();
     llvm::Function* arenaAllocFn();
+    bool isKernel() const;
+    llvm::Function* kernelScratchFn();
 
     llvm::Module& M;
     llvm::LLVMContext& m_ctx;
     llvm::Function* m_new_fn = nullptr;
     llvm::GlobalVariable* m_arena_global = nullptr;
     llvm::Function* m_phys_base = nullptr;
+    /// Next free offset in a kernel's per-invocation scratch block; reset for
+    /// every function body (see `isKernel`).
+    uint64_t m_scratch_off = 0;
 
     llvm::DenseMap<llvm::Type*, llvm::Type*> m_types;
     std::map<llvm::Value*, llvm::Value*> m_values;  // old -> new
@@ -203,6 +220,51 @@ llvm::Function* Retyper::arenaAllocFn()
     return llvm::Function::Create(fty, llvm::Function::ExternalLinkage,
                                   kArenaAllocName, &M);
 }
+
+/// Is the function being rebuilt one that is handed the whole storage buffer,
+/// rather than a ShadeBlock of its own?
+///
+/// Everything in the device runtime that a dispatch enters with `base` is a
+/// kernel in this sense: the four `osl_vk_wave_...` passes, the per-material
+/// shading entries, and `wave_shade_body` -- which takes `base` too and only
+/// derives its pixel's arena from it (`arena = base + arena_offset + pix *
+/// arena_stride`) halfway down.  The distinction matters because the legalizer
+/// replaces `alloca` with an allocation out of "the pointer in argument 0",
+/// which is a per-invocation arena only for a body the compiler emitted with
+/// `sg` first.
+bool Retyper::isKernel() const
+{
+    return m_new_fn && is_kernel_function(m_new_fn->getName());
+}
+
+
+llvm::Function* Retyper::kernelScratchFn()
+{
+    static const char* kName = "osl_vk_kernel_scratch";
+    llvm::Function* F       = M.getFunction(kName);
+    if (!F) {
+        for (auto& Cand : M)
+            if (!Cand.isDeclaration() && Cand.getName().contains(kName)) {
+                F = &Cand;
+                break;
+            }
+    }
+    if (F) {
+        auto it = m_functions.find(F);
+        if (it != m_functions.end())
+            return it->second;
+        return F;
+    }
+    llvm::Type* ptr      = llvm::PointerType::get(m_ctx, device_pointer_as());
+    llvm::Type* i64      = llvm::Type::getInt64Ty(m_ctx);
+    llvm::Type* params[2] = { ptr, i64 };
+    llvm::FunctionType* fty
+        = llvm::FunctionType::get(ptr, llvm::ArrayRef<llvm::Type*>(params, 2),
+                                  false);
+    return llvm::Function::Create(fty, llvm::Function::ExternalLinkage, kName,
+                                  &M);
+}
+
 
 llvm::Type* Retyper::mapType(llvm::Type* T)
 {
@@ -565,6 +627,28 @@ llvm::Value* Retyper::recreate(llvm::Instruction& I, llvm::IRBuilder<>& B,
         // Hand the storage out of the per-invocation arena instead, which lives
         // at the far end of the same storage buffer as everything else, so the
         // pointer it hands back has the address space every consumer expects.
+        //
+        // A *kernel* is the exception.  `osl_vk_wave_*` (and the per-material
+        // shading entries) are handed the whole storage buffer, not a
+        // ShadeBlock, so "the per-invocation arena" of such a function does not
+        // exist: using its first argument as the base would make every
+        // invocation bump one shared cursor, share one set of stack objects and
+        // scribble the cursor over FrameParams.  Those functions get their own
+        // slice of `wf_scratch`, indexed by the invocation id, with the offsets
+        // fixed here at build time.
+        if (isKernel()) {
+            uint64_t off = m_scratch_off;
+            uint64_t size = M.getDataLayout().getTypeAllocSize(ET);
+            m_scratch_off = (off + size + 15) & ~(uint64_t)15;
+            if (m_scratch_off > (uint64_t)osl_vk_abi::kKernelScratchStride)
+                log += "kernel scratch overflow in " + m_new_fn->getName().str()
+                       + "\n";
+            Function* scratch = kernelScratchFn();
+            llvm::Value* args[2] = { m_new_fn->getArg(0), B.getInt64(off) };
+            return B.CreateCall(
+                scratch->getFunctionType(), scratch,
+                llvm::ArrayRef<llvm::Value*>(args, 2), AI.getName());
+        }
         Value* sg = arenaBase();
         if (sg) {
             const llvm::DataLayout& DL = M.getDataLayout();
@@ -949,6 +1033,9 @@ bool Retyper::rebuildBody(llvm::Function* oldfn, llvm::Function* newfn,
     using namespace llvm;
 
     m_new_fn = newfn;
+
+    // Each function body claims its own scratch offsets (see m_scratch_off).
+    m_scratch_off = 0;
 
     // Blocks first, so branch targets resolve.
     std::vector<BasicBlock*> newblocks;
@@ -3219,6 +3306,105 @@ static int flatten_to_dispatcher (llvm::Module& M)
 }
 
 
+/// The runtime entry point with this name, or a declaration of it.
+///
+/// A group's module has the runtime internalised and its names prefixed with the
+/// group index, so an exact lookup is not enough.
+static llvm::Function* find_runtime_fn (llvm::Module& M, llvm::StringRef name)
+{
+    using namespace llvm;
+    if (Function* F = M.getFunction(name))
+        return F;
+    for (Function& Cand : M)
+        if (Cand.getName().contains(name))
+            return &Cand;
+    Type* ptr  = PointerType::get(M.getContext(), device_pointer_as());
+    Type* i64  = Type::getInt64Ty(M.getContext());
+    Type* params[3] = { ptr, i64, i64 };
+    FunctionType* fty
+        = FunctionType::get(ptr, ArrayRef<Type*>(params, 3), false);
+    return Function::Create(fty, Function::ExternalLinkage, name, &M);
+}
+
+
+/// Give the objects the dispatcher demoted to memory their device storage.
+///
+/// `flatten_to_dispatcher` runs after the rewriter, and it has to put every
+/// value that a case block reads into memory (`DemoteRegToStack`).  Those
+/// `alloca`s are therefore created too late to be rewritten, and the SPIR-V
+/// backend turns each of them into a `Function` variable.  That is legal SPIR-V
+/// and it is per-invocation, so the module still validates -- but the flattened
+/// shading body ends up with 574 of them, and the Intel driver miscompiles the
+/// body once it carries that many: pixels come back with a hit id from outside
+/// the triangle array, a material index that belongs to another triangle, and no
+/// closures at all.  Handing them the kernel's own slice of `wf_scratch` -- the
+/// same storage the wave passes use for their stack objects -- keeps the
+/// flattened body free of `Function` variables.
+///
+/// Nothing else has to be rewritten here: the loads and stores around these
+/// objects already carry the retyped pointee, only the pointer operand changes.
+static int lower_remaining_allocas (llvm::Module& M, int& over, int& skipped)
+{
+    using namespace llvm;
+    const DataLayout& DL = M.getDataLayout();
+    int lowered          = 0;
+    over = 0;
+    skipped = 0;
+    for (Function& F : M) {
+        if (F.isDeclaration())
+            continue;
+        const bool kernel = is_kernel_function(F.getName());
+        // Only the dispatch entry points are done here.  A helper's `alloca`
+        // becomes a `Function` variable, which is per-invocation and correct;
+        // what the driver cannot cope with is the *flattened* shading body,
+        // where one function ends up with several hundred of them.  A helper
+        // also has no per-invocation arena of its own to hand them to -- its
+        // first argument is whatever object it operates on -- so rewriting them
+        // here would put their storage inside that object.
+        if (!kernel)
+            continue;
+        std::vector<AllocaInst*> All;
+        for (BasicBlock& BB : F)
+            for (Instruction& I : BB)
+                if (isa<AllocaInst>(I))
+                    All.push_back(&cast<AllocaInst>(I));
+        if (All.empty())
+            continue;
+        Function* scratch = nullptr;
+        uint64_t off      = 0;
+        uint64_t top      = 0;
+        for (AllocaInst* AI : All) {
+            if (!AI->isStaticAlloca()) {
+                ++skipped;
+                continue;
+            }
+            uint64_t sz = DL.getTypeAllocSize(AI->getAllocatedType());
+            IRBuilder<> B(AI);
+            Type* i64 = Type::getInt64Ty(M.getContext());
+            off       = (off + 15) & ~(uint64_t)15;
+            uint64_t slot = off;
+            off           = (off + sz + 15) & ~(uint64_t)15;
+            top           = off;
+            if (off > (uint64_t)osl_vk_abi::kKernelScratchStride)
+                ++over;
+            if (!scratch)
+                scratch = find_runtime_fn(M, "osl_vk_kernel_scratch");
+            Value* args[2] = { F.getArg(0), B.getInt64(slot) };
+            Value* P       = B.CreateCall(scratch->getFunctionType(), scratch,
+                                          ArrayRef<Value*>(args, 2),
+                                          AI->getName());
+            AI->replaceAllUsesWith(P);
+            AI->eraseFromParent();
+            ++lowered;
+        }
+        if (top && getenv("OSL_VULKAN_LLVM_SPIRV_TRACE"))
+            fprintf(stderr, "[legalize] scratch %s needs %llu byte(s)\n",
+                    F.getName().str().c_str(), (unsigned long long)top);
+    }
+    return lowered;
+}
+
+
 /// Everything the LLVM SPIR-V backend needs but cannot do for itself, applied
 /// to a module that is already at its final shape.  @p device_abi adds the
 /// parts that only make sense once the entry points exist -- the combined
@@ -3242,7 +3428,7 @@ static void apply_llvm_vulkan_shape (llvm::Module& M, const char* when,
     int kernels = 0, gids = 0, unused = 0, spvgep = 0, internal = 0, folded = 0,
         pools = 0, memsets = 0, memcpys = 0, ptrcasts = 0, scalargeps = 0,
         foldgeps = 0, dyncpys = 0, flat = 0, chains = 0, marked = 0,
-        agggeps = 0, aggeskip = 0;
+        agggeps = 0, aggeskip = 0, lowered = 0;
     if (device_abi) {
         memsets  = lower_constant_memsets(M);
         memcpys  = lower_constant_memcpys(M);
@@ -3274,6 +3460,19 @@ static void apply_llvm_vulkan_shape (llvm::Module& M, const char* when,
         if (getenv("OSL_VULKAN_LLVM_FLATTEN_CFG")
             && atoi(getenv("OSL_VULKAN_LLVM_FLATTEN_CFG")) != 0)
             flat = flatten_to_dispatcher(M);
+        int lower_over = 0, lower_skip = 0;
+        // Off by default: routing the demoted objects through `wf_scratch` is
+        // the shape this is heading for, but the Intel driver loses the device
+        // when the shading body's several hundred objects live in the storage
+        // buffer, so the option stays opt-in until that is understood.
+        if (getenv("OSL_VULKAN_LLVM_LOWER_FLAT")
+            && atoi(getenv("OSL_VULKAN_LLVM_LOWER_FLAT")) != 0)
+            lowered = lower_remaining_allocas(M, lower_over, lower_skip);
+        if (lower_over || lower_skip)
+            fprintf(stderr,
+                    "[legalize] %d stack object(s) past the kernel scratch "
+                    "stride, %d dynamic alloca(s) left alone\n",
+                    lower_over, lower_skip);
         marked   = getenv("OSL_VULKAN_MARK_MERGES") ? mark_dispatch_merges(M)
                                                      : 0;
     }
@@ -3285,10 +3484,11 @@ static void apply_llvm_vulkan_shape (llvm::Module& M, const char* when,
                 "internalized=%d memsets=%d memcpys=%d dyn-memcpys=%d "
                 "ptrcasts=%d scalar-geps=%d "
                 "folded-geps=%d chains=%d agg-geps=%d agg-skipped=%d "
-                "flattened=%d marked=%d\n",
+                "flattened=%d marked=%d stack-objects=%d\n",
                 when, inb, gep, ini, libm, spvgep, folded, pools, kernels, gids,
                 unused, internal, memsets, memcpys, dyncpys, ptrcasts,
-                scalargeps, foldgeps, chains, agggeps, aggeskip, flat, marked);
+                scalargeps, foldgeps, chains, agggeps, aggeskip, flat, marked,
+                lowered);
 }
 
 

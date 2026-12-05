@@ -462,6 +462,9 @@ struct SceneView {
     int ntris;
     int nlightprims;
     int num_bvh_nodes;
+    /// DEBUG: four floats per pixel the traversal publishes for the host when
+    /// `OSL_VULKAN_DEBUG_PIXEL` is set.  Null on the shadow slots.
+    VK_GLOBAL float* dbg;
 };
 
 // --- helpers for the sheared watertight traversal (bvh.cpp:220-262) ---------
@@ -552,7 +555,9 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
 
     if (s.num_bvh_nodes <= 0) {
         // No BVH uploaded: linear sweep (the pre-BVH behaviour).
+        int iters = 0;
         for (int i = 0; i < s.ntris; ++i) {
+            ++iters;
             if (i == skip_id || i == skip_id_b)
                 continue;
             TriangleIndices ti = tri_at((GlobalCPtr)s.tris, i);
@@ -567,6 +572,12 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
                 h.v  = v;
                 h.id = i;
             }
+        }
+        if (s.dbg) {
+            s.dbg[0] = r.direction.x;
+            s.dbg[1] = r.origin.x;
+            s.dbg[2] = (float)h.id;
+            s.dbg[3] = (float)iters;
         }
         (void)s.normals;
         (void)s.tri_n;
@@ -600,6 +611,13 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
         if (best < stack_dist(stack, stackPtr))
             continue;
         const int ni            = stack_node(stack, stackPtr);
+        // The stack slot holds kTraversalStackDepth entries and the tree is
+        // known to the host, so an index outside it can only come from a state
+        // that the traversal itself would then walk off the end of the arena
+        // with.  Ending the ray here keeps a driver page fault out of the
+        // picture; it costs the hit only if the BVH were malformed.
+        if (ni < 0 || ni >= (int)s.num_bvh_nodes)
+            continue;
         VK_GLOBAL const BvhNodeVK* node
             = (VK_GLOBAL const BvhNodeVK*)((GlobalCPtr)s.nodes
                                            + (unsigned long long)ni
@@ -607,9 +625,13 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
         const unsigned nprims   = node->nprims;
         if (nprims) {
             const unsigned base = node->child;
+            if (base >= (unsigned)s.ntris)
+                continue;
             for (unsigned i = 0; i < nprims; ++i) {
                 const int id = (int)*(VK_GLOBAL const unsigned*)((GlobalCPtr)s.bvh_idx
                                     + (unsigned long long)(base + i) * 4ULL);
+                if (id < 0 || id >= s.ntris)
+                    continue;
                 if (id == skip_id || id == skip_id_b)
                     continue;  // the surface we just left, or the lit triangle
                 TriangleIndices ti = tri_at((GlobalCPtr)s.tris, id);
@@ -649,6 +671,8 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
         } else {
             int c1 = (int)node->child;
             int c2 = c1 + 1;
+            if (c1 < 0 || c2 >= (int)s.num_bvh_nodes)
+                continue;
             float d1 = 0.0f, d2 = 0.0f;
             bool hit1 = box_intersect_vk(org, rdir, best, s.nodes[c1].bounds,
                                          &d1);
@@ -665,12 +689,20 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
                 c1             = c2;
                 c2             = tc;
             }
+            // Both children may need a slot, and the slot is only
+            // kTraversalStackDepth entries deep: writing past it would spill
+            // into the next path's state and, at the end of the buffer, off the
+            // arena entirely.  Stop the ray instead.
+            if (stackPtr + 2 > kTraversalStackDepth)
+                break;
             stack_node_set(stack, stackPtr, c2);
             stack_dist_set(stack, stackPtr, d2);
-            stackPtr += hit2;
+            if (hit2)
+                ++stackPtr;
             stack_node_set(stack, stackPtr, c1);
             stack_dist_set(stack, stackPtr, d1);
-            stackPtr += hit1;
+            if (hit1)
+                ++stackPtr;
         }
     }
     if (h.id < 0)
@@ -6108,6 +6140,21 @@ wave_hit_load(VK_GLOBAL const FrameParams* p, GlobalPtr base,
 
 // ---- pass 1: ray generation ------------------------------------------------
 
+/// Where a kernel's former `alloca`s live: `off` bytes into this invocation's
+/// private slice of the scratch region.  The offset is a build-time constant,
+/// so no cursor is involved and no state has to be reset between waves.
+extern "C" GlobalPtr osl_vk_kernel_scratch(GlobalPtr base, long long off)
+{
+    VK_GLOBAL const FrameParams* p
+        = (VK_GLOBAL const FrameParams*)(base + kFrameParamsOffset);
+
+    const unsigned long long gid = get_global_id(0);
+    return base + (unsigned long long)p->wf_scratch
+           + gid * (unsigned long long)kKernelScratchStride
+           + (unsigned long long)off;
+}
+
+
 extern "C" void osl_vk_wave_gen(GlobalPtr base)
 {
     VK_GLOBAL const FrameParams* p
@@ -6262,6 +6309,10 @@ extern "C" void osl_vk_wave_intersect(GlobalPtr base)
     // the walk stack between them would corrupt both.
     SceneView scene;
     WAVE_SCENE_SETUP(scene, pix * 3 + slot)
+    // DEBUG: the path slot publishes four floats from inside the flattened
+    // traversal, which is where a lost value would show up and the kernel's own
+    // copies of the ray would not.
+    scene.dbg = is_path ? (wf_fp(base, p->out_offset) + pix * 4) : nullptr;
 
     Hit h = intersect_scene(scene, ray, tmax, skip_a, skip_b);
     if (is_path) {

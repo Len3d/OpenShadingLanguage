@@ -1446,12 +1446,42 @@ SimpleRaytracer::init_vulkan_shading()
         }
     }
     std::vector<uint32_t> spirv;
+    bool spirv_ok = false;
+    // OSL_VULKAN_SPIRV_LOAD=<file> takes the module from disk instead of
+    // compiling the one just assembled.  Assembly still runs -- the entry
+    // names, the group count and the arena layout all come from the IR -- but
+    // nothing is emitted, so a module that was edited by hand or shrunk by
+    // spirv-reduce can be tried against the driver without a rebuild.  That is
+    // the only practical way to bisect a fault that needs a live dispatch.
+    if (const char* load = getenv("OSL_VULKAN_SPIRV_LOAD")) {
+        FILE* fp = fopen(load, "rb");
+        long n   = 0;
+        if (fp) {
+            fseek(fp, 0, SEEK_END);
+            n = ftell(fp);
+            fseek(fp, 0, SEEK_SET);
+            if (n > 0 && n % 4 == 0) {
+                spirv.resize(size_t(n) / 4);
+                if (fread(spirv.data(), 4, spirv.size(), fp) != spirv.size())
+                    n = 0;
+            } else {
+                n = 0;
+            }
+            fclose(fp);
+        }
+        if (spirv.empty()) {
+            fprintf(stderr, "[vulkan] cannot read %s as SPIR-V\n", load);
+            vulkan_report_failure("SPIR-V load failed", load);
+            return;
+        }
+        fprintf(stderr, "[vulkan] loaded %s (%zu words)\n", load, spirv.size());
+        spirv_ok = true;
+    }
     // OSL_VULKAN_LLVM_SPIRV=1 routes the same module text through LLVM's own
     // SPIR-V backend (Vulkan flavor) instead of clspv.  See
     // src/liboslexec/vulkan_spirv_llvm.cpp for what the flavor needs; the
     // default stays clspv because the arena ABI still stores pointers.
-    bool spirv_ok = false;
-    if (OSL::pvt::vulkan_llvm_spirv_enabled()) {
+    if (spirv.empty() && OSL::pvt::vulkan_llvm_spirv_enabled()) {
         OSL::pvt::VulkanAddressSpaceStats st
             = OSL::pvt::vulkan_address_space_stats(mod_ir);
         fprintf(stderr,
@@ -1459,7 +1489,7 @@ SimpleRaytracer::init_vulkan_shading()
                 "pointers: %d global, %d generic, %d function\n",
                 st.kernels, st.functions, st.global, st.generic, st.function);
         spirv_ok = OSL::pvt::vulkan_compile_ir_via_llvm(mod_ir, spirv, log);
-    } else {
+    } else if (spirv.empty()) {
         spirv_ok = OSL::pvt::clspv_compile(mod_ir,
                                            "-x ir --arch=spirv64 --spv-version=1.4",
                                            spirv, log);
@@ -2129,6 +2159,20 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 m_mesh_surfacearea.size(), tri_area.empty() ? -1.0f : tri_area[0],
                 ntris ? ntris - 1 : (size_t)0,
                 tri_area.empty() ? -1.0f : tri_area[tri_area.size() - 1]);
+        fprintf(stderr, "[vulkan] cpu geometry: v0=(%g %g %g) t0=(%d %d %d)\n",
+                scene.verts.empty() ? 0.0f : (double)scene.verts[0].x,
+                scene.verts.empty() ? 0.0f : (double)scene.verts[0].y,
+                scene.verts.empty() ? 0.0f : (double)scene.verts[0].z,
+                scene.triangles.empty() ? -1 : scene.triangles[0].a,
+                scene.triangles.empty() ? -1 : scene.triangles[0].b,
+                scene.triangles.empty() ? -1 : scene.triangles[0].c);
+        if (scene.verts.size() > 1) {
+            const Vec3& a = scene.verts[0];
+            const Vec3& b = scene.verts[1];
+            fprintf(stderr, "[vulkan] cpu edge: e=(%g %g %g) b.x=%g\n",
+                    (double)(b.x - a.x), (double)(b.y - a.y),
+                    (double)(b.z - a.z), (double)b.x);
+        }
     }
     size_t out_off  = take(npix * sizeof(float) * 4);
     /// Wavefront buffers, one component per array (SoA), one entry per pixel:
@@ -2161,6 +2205,10 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     // One traversal stack per pixel and per intersection slot: the three slots
     // of a pixel run as independent work items, so each needs its own stack.
     size_t wf_stack = take(3 * npix * (size_t)kTraversalStackStride);
+    /// Private scratch for the kernel stack objects (see `kKernelScratchStride`):
+    /// the intersection pass runs three invocations per pixel, the others at
+    /// most one, so three blocks per pixel covers every dispatch.
+    size_t wf_scratch = take(3 * npix * (size_t)kKernelScratchStride);
     // NEE hand-off: the shading pass publishes the shadow rays it wants here
     // and the next intersection wave traces them (see `wf_nee_pending`).
     size_t wf_nee_pending = take(npix * sizeof(int));
@@ -2485,6 +2533,7 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fp.wf_hit_id         = (long long)wf_hit_id;
     fp.wf_hit_ok         = (long long)wf_hit_ok;
     fp.wf_stack          = (long long)wf_stack;
+    fp.wf_scratch        = (long long)wf_scratch;
     fp.wf_nee_pending    = (long long)wf_nee_pending;
     fp.wf_p_x            = (long long)wf_p_x;
     fp.wf_p_y            = (long long)wf_p_y;
@@ -2563,6 +2612,11 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     fp.bvh_offset        = (long long)bvh_off;
     fp.bvh_index_offset  = (long long)bidx_off;
     fp.num_bvh_nodes     = (int)nbnodes;
+    // DEBUG: publishing zero nodes makes the device walk take its linear-sweep
+    // branch, which exercises the vertex fetch and the triangle test without
+    // the node traversal.  It tells the two apart when every ray misses.
+    if (getenv("OSL_VK_FORCE_LINEAR"))
+        fp.num_bvh_nodes = 0;
     fp.num_bvh_indices   = (int)nbvidx;
     // Texture filter variant: 0 trilinear over the mip chain, 1 mip 0 bilinear,
     // 2 nearest mip level, 3 mip 0 without a chain index.
@@ -3050,6 +3104,37 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                         "next_pend_l=%d next_pend_bg=%d\n",
                         b, live_n, hit_l, hit_bg, pend_l, pend_bg);
             }
+            if (getenv("OSL_VULKAN_PROBE_PATH") && s == 0 && b <= 3) {
+                // What the shading pass left behind for the next wave, pixel by
+                // pixel: a path that dies immediately shows up as active=0 with
+                // a zero -- or a NaN -- throughput.
+                std::vector<float> tr(npix), tg(npix), tb(npix), bp(npix);
+                std::vector<float> ox(npix), oy(npix), oz(npix);
+                std::vector<float> dx(npix), dy(npix), dz(npix), ht(npix);
+                std::vector<int> dep(npix), hid(npix), hok(npix);
+                m_vk->download(fp.wf_thr_r, tr.data(), npix * 4, err);
+                m_vk->download(fp.wf_thr_g, tg.data(), npix * 4, err);
+                m_vk->download(fp.wf_thr_b, tb.data(), npix * 4, err);
+                m_vk->download(fp.wf_bpdf, bp.data(), npix * 4, err);
+                m_vk->download(fp.wf_depth, dep.data(), npix * 4, err);
+                m_vk->download(fp.wf_org_x, ox.data(), npix * 4, err);
+                m_vk->download(fp.wf_org_y, oy.data(), npix * 4, err);
+                m_vk->download(fp.wf_org_z, oz.data(), npix * 4, err);
+                m_vk->download(fp.wf_dir_x, dx.data(), npix * 4, err);
+                m_vk->download(fp.wf_dir_y, dy.data(), npix * 4, err);
+                m_vk->download(fp.wf_dir_z, dz.data(), npix * 4, err);
+                m_vk->download(fp.wf_hit_t, ht.data(), npix * 4, err);
+                m_vk->download(fp.wf_hit_id, hid.data(), npix * 4, err);
+                m_vk->download(fp.wf_hit_ok, hok.data(), npix * 4, err);
+                for (size_t i = 0; i < npix; ++i)
+                    fprintf(stderr,
+                            "[vulkan] path b%d px%zu active=%d depth=%d "
+                            "thr=(%g,%g,%g) bpdf=%g o=(%g,%g,%g) "
+                            "d=(%g,%g,%g) hit=(ok%d id%d t%g)\n",
+                            b, i, live[i], dep[i], tr[i], tg[i], tb[i], bp[i],
+                            ox[i], oy[i], oz[i], dx[i], dy[i], dz[i], hok[i],
+                            hid[i], ht[i]);
+            }
             if (!any_live && !any_nee) {
                 waves_skipped += bounces - b;
                 break;
@@ -3071,8 +3156,51 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 && (size_t)px < (size_t)xres && (size_t)py < (size_t)yres) {
                 size_t i = ((size_t)py * (size_t)xres + (size_t)px) * 4;
                 fprintf(stderr,
-                        "[vulkan] sample %d px(%d,%d) = %g %g %g\n", s, px, py,
-                        one[i], one[i + 1], one[i + 2]);
+                        "[vulkan] sample %d px(%d,%d) = %g %g %g %g\n", s, px, py,
+                        one[i], one[i + 1], one[i + 2], one[i + 3]);
+                // TEMP-DIAG: the NEE hand-off for this pixel, as the last wave
+                // left it -- what the shading pass asked for, and what the
+                // visibility pass found.
+                {
+                    const size_t k = (size_t)py * (size_t)xres + (size_t)px;
+                    float lr = 0, lg = 0, lb = 0, lt = 0, bgv = 0;
+                    float pxx = 0, pyy = 0, pzz = 0, lx = 0, ly = 0, lz = 0;
+                    int vl = 0, lid = 0, hid = 0, hok = 0, act = 0;
+                    std::string derr;
+                    m_vk->download(fp.wf_lc_r, &lr, 4, derr);
+                    m_vk->download(fp.wf_lc_g, &lg, 4, derr);
+                    m_vk->download(fp.wf_lc_b, &lb, 4, derr);
+                    m_vk->download(fp.wf_l_tmax, &lt, 4, derr);
+                    m_vk->download(fp.wf_vis_l, &vl, sizeof(int), derr);
+                    m_vk->download(fp.wf_vis_bg, &bgv, 4, derr);
+                    m_vk->download(fp.wf_l_lid, &lid, sizeof(int), derr);
+                    m_vk->download(fp.wf_hit_id, &hid, sizeof(int), derr);
+                    m_vk->download(fp.wf_hit_ok, &hok, sizeof(int), derr);
+                    m_vk->download(fp.wf_active, &act, sizeof(int), derr);
+                    // Offsets above are element 0; re-read at the pixel's index.
+                    m_vk->download(fp.wf_lc_r + (long long)k * 4, &lr, 4, derr);
+                    m_vk->download(fp.wf_lc_g + (long long)k * 4, &lg, 4, derr);
+                    m_vk->download(fp.wf_lc_b + (long long)k * 4, &lb, 4, derr);
+                    m_vk->download(fp.wf_l_tmax + (long long)k * 4, &lt, 4, derr);
+                    m_vk->download(fp.wf_vis_l + (long long)k * 4, &vl,
+                                   sizeof(int), derr);
+                    m_vk->download(fp.wf_vis_bg + (long long)k * 4, &bgv, 4,
+                                   derr);
+                    m_vk->download(fp.wf_l_lid + (long long)k * 4, &lid,
+                                   sizeof(int), derr);
+                    m_vk->download(fp.wf_p_x + (long long)k * 4, &pxx, 4, derr);
+                    m_vk->download(fp.wf_p_y + (long long)k * 4, &pyy, 4, derr);
+                    m_vk->download(fp.wf_p_z + (long long)k * 4, &pzz, 4, derr);
+                    fprintf(stderr,
+                            "[vulkan] nee px(%d,%d) lc=(%g,%g,%g) l_tmax=%g "
+                            "vis_l=%d vis_bg=%g lid=%d hit=(%d,%d) act=%d "
+                            "P=(%g,%g,%g)\n",
+                            px, py, lr, lg, lb, lt, vl, bgv, lid, hid, hok, act,
+                            pxx, pyy, pzz);
+                    (void)lx;
+                    (void)ly;
+                    (void)lz;
+                }
             }
         }
         for (size_t i = 0; i < image.size(); ++i)

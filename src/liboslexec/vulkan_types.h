@@ -228,6 +228,26 @@ static const int kShadeBlockStride = ((int)sizeof(ShadeBlock) + 15) & ~15;
 static const int kTraversalStackDepth  = 64;
 static const int kTraversalStackStride = kTraversalStackDepth * 8;
 
+/// Per-invocation block for the stack objects of a runtime *kernel*.
+///
+/// A kernel has no shader-globals pointer: its first argument is the whole
+/// storage buffer.  The legalizer turns every `alloca` into an allocation out of
+/// the per-invocation arena it is given, which is right for a shader body
+/// (`sg` is that body's own ShadeBlock) and catastrophic for a kernel -- every
+/// invocation would bump the same cursor and share the same storage, so the
+/// SceneView and Ray of all three intersection slots would land on top of one
+/// another, and the cursor itself would be written over FrameParams.  Kernels
+/// therefore get their own slice instead: `gid * kKernelScratchStride` bytes
+/// into `wf_scratch`, with the objects' offsets fixed at build time.
+///
+/// The size is driven by `wave_shade_body` rather than by the wave kernels: a
+/// shader body has the whole OSL layer chain inlined into it, and its stack
+/// objects (locals, closures, parameter temporaries) currently need 960 bytes
+/// for the Cornell scene.  Anything less lets one invocation's scratch run into
+/// the next one's, which shows up as scattered pixels that silently produce no
+/// closures at all.
+static const int kKernelScratchStride = 12288;
+
 // -----------------------------------------------------------------------------
 // Whole-frame render layout (the Vulkan equivalent of cuda/optix_raytracer.cu)
 // -----------------------------------------------------------------------------
@@ -394,6 +414,10 @@ struct FrameParams {
     /// segfaults inside vkCreateComputePipelines on that instruction (its
     /// storage-buffer flavour is fine, the old megakernel module had 251).
     long long wf_stack;
+    /// One `kKernelScratchStride` block per kernel invocation, freed and reused
+    /// by the next wave: the storage of the stack objects a *kernel* declares
+    /// (its SceneView, its Ray, its Hit).  See `kKernelScratchStride`.
+    long long wf_scratch;
     /// NEE shadow rays.  The shading pass cannot traverse the BVH itself: it
     /// would inline a second and a third copy of the walk (about 10.7k SPIR-V
     /// words each).  It publishes the rays it wants to shoot here instead, and
