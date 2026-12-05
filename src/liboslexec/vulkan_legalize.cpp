@@ -7,9 +7,14 @@
 #include "vulkan_types.h"
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SCCIterator.h>
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
@@ -17,18 +22,25 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/IntrinsicsSPIRV.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Scalar/Reg2Mem.h>
+#include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/FixIrreducible.h>
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include <llvm/ADT/PostOrderIterator.h>
 #include <vector>
@@ -78,22 +90,51 @@ private:
                                  llvm::SmallVectorImpl<llvm::Value*>& args);
 
     // ---- per-invocation arena (replaces alloca) ----
-    /// The shader-globals pointer of the function being rebuilt, or null when
-    /// this function has no way to reach the arena (a helper that takes no
-    /// sg argument).  Its first pointer argument is the ShaderGlobals by
-    /// OSL's calling convention.
+    /// Where the storage for a former `alloca` comes from: the function's
+    /// shader-globals pointer, or -- when the function no longer takes one,
+    /// which is the case for the combined device module's entry points -- the
+    /// arena global itself.
     llvm::Value* arenaBase();
     llvm::Function* arenaAllocFn();
 
     llvm::Module& M;
     llvm::LLVMContext& m_ctx;
     llvm::Function* m_new_fn = nullptr;
+    llvm::GlobalVariable* m_arena_global = nullptr;
+    llvm::Function* m_phys_base = nullptr;
 
     llvm::DenseMap<llvm::Type*, llvm::Type*> m_types;
     std::map<llvm::Value*, llvm::Value*> m_values;  // old -> new
     std::map<llvm::Function*, llvm::Function*> m_functions;
     std::vector<std::pair<llvm::PHINode*, llvm::PHINode*>> m_phis;
 };
+
+/// The storage class every device pointer lives in.
+///
+/// With clspv it is address space 1 ("global"), which clspv's InferAddress-
+/// Spaces pushes down to Private/Global.  LLVM's Vulkan flavor has no such
+/// pass: address space 1 is *CrossWorkgroup*, which Vulkan rejects outright, so
+/// the storage class has to be spelled out here.
+///
+/// It is 14 (the physical-storage-buffer class), not 11 (storage buffer), because
+/// the device runtime stores arena *offsets* in its closure nodes and derives
+/// them from pointer differences: `(long long)(a - (sg + kOffPool))`.  SPIR-V only
+/// lets `OpConvertPtrToU`/`OpConvertPtrToU` touch pointers of the
+/// PhysicalStorageBuffer class -- under the logical addressing model a descriptor
+/// pointer has no address at all -- so a module that subtracts two arena
+/// pointers is only valid when those pointers carry the buffer's device address.
+/// See `physical_arena_base()` for where that address comes from.
+static unsigned device_pointer_as ()
+{
+    static const unsigned AS = []() {
+        const char* e = getenv("OSL_VULKAN_LLVM_SPIRV");
+        if (!(e && e[0] && e[0] != '0'))
+            return 1u;  // clspv: cross-workgroup until it infers otherwise
+        const char* a = getenv("OSL_VULKAN_LLVM_SPIRV_LOGICAL");
+        return (a && a[0] && a[0] != '0') ? 11u : 14u;
+    }();
+    return AS;
+}
 
 /// The bump allocator that replaces `alloca` on the device.
 ///
@@ -103,12 +144,26 @@ static const char* kArenaAllocName = "osl_vk_arena_alloc";
 
 llvm::Value* Retyper::arenaBase()
 {
-    if (!m_new_fn || m_new_fn->arg_empty())
-        return nullptr;
-    auto* PT = llvm::cast<llvm::PointerType>(m_new_fn->getArg(0)->getType());
-    if (PT->getAddressSpace() != 1)
-        return nullptr;
-    return m_new_fn->getArg(0);
+    if (m_new_fn && !m_new_fn->arg_empty()) {
+        auto* PT = llvm::cast<llvm::PointerType>(m_new_fn->getArg(0)->getType());
+        if (PT->getAddressSpace() != device_pointer_as())
+            return nullptr;
+        return m_new_fn->getArg(0);
+    }
+    // A function that takes no pointer argument still needs somewhere to put
+    // what used to be an `alloca` (a stack object whose address is handed to
+    // another routine, which SPIR-V only allows when that pointer lives in a
+    // storage class the VariablePointers capability covers).  The physical arena
+    // base is reachable from anywhere, so use it: by the time the device module
+    // is retyped the entry points may already have lost their argument.
+    if (m_phys_base && m_new_fn) {
+        llvm::IRBuilder<> B(&*m_new_fn->getEntryBlock().getFirstInsertionPt());
+        return B.CreateCall(m_phys_base, llvm::ArrayRef<llvm::Value*>(),
+                            "osl_vk_phys_base");
+    }
+    if (m_arena_global)
+        return mapValue(m_arena_global);
+    return nullptr;
 }
 
 llvm::Function* Retyper::arenaAllocFn()
@@ -118,17 +173,32 @@ llvm::Function* Retyper::arenaAllocFn()
     // created before any body is).  Hand back that shell: calling the old
     // function object here would leave the rebuilt module pointing at a
     // function that the swap phase erases -- which prints as `call <badref>`.
-    if (auto* F = M.getFunction(kArenaAllocName)) {
+    //
+    // A plain lookup by name only works on a module that has not been through
+    // the per-group stage: that stage internalises the runtime and prefixes
+    // every name with the group index (`g0_osl_vk_arena_alloc`).  Missing that
+    // copy is what used to leave a *synthetic* declaration behind, typed in
+    // clspv's address space 1 -- a storage class Vulkan does not have.
+    llvm::Function* F = M.getFunction(kArenaAllocName);
+    if (!F) {
+        for (auto& Cand : M)
+            if (!Cand.isDeclaration()
+                && Cand.getName().contains(kArenaAllocName)) {
+                F = &Cand;
+                break;
+            }
+    }
+    if (F) {
         auto it = m_functions.find(F);
         if (it != m_functions.end())
             return it->second;
         return F;
     }
-    llvm::Type* ptr1 = llvm::PointerType::get(m_ctx, 1);
+    llvm::Type* ptr  = llvm::PointerType::get(m_ctx, device_pointer_as());
     llvm::Type* i64  = llvm::Type::getInt64Ty(m_ctx);
-    llvm::Type* params[3] = { ptr1, i64, i64 };
+    llvm::Type* params[3] = { ptr, i64, i64 };
     llvm::FunctionType* fty
-        = llvm::FunctionType::get(ptr1, llvm::ArrayRef<llvm::Type*>(params, 3),
+        = llvm::FunctionType::get(ptr, llvm::ArrayRef<llvm::Type*>(params, 3),
                                  false);
     return llvm::Function::Create(fty, llvm::Function::ExternalLinkage,
                                   kArenaAllocName, &M);
@@ -160,8 +230,15 @@ llvm::Type* Retyper::mapType(llvm::Type* T)
         // that are stored into the buffer (the closure pool cursor, sg.Ci) are
         // the one form Vulkan needs a capability for, and that capability is
         // SPV_KHR_variable_pointers.
-        if (PT->getAddressSpace() == 0)
-            result = llvm::PointerType::get(m_ctx, 1);
+        // Address space 11 (the storage-buffer class) joins 0 and 1 here: in
+        // the physical-addressing build the descriptor variable is gone and the
+        // arena is reached through its device address, so a leftover 11 would
+        // leave one half of the module in the logical model and the other half
+        // in the physical one -- which is not a module at all.
+        const unsigned A = PT->getAddressSpace();
+        if (A == 0 || A == 1
+            || (A == 11 && device_pointer_as() == 14))
+            result = llvm::PointerType::get(m_ctx, device_pointer_as());
     } else if (auto* FT = llvm::dyn_cast<llvm::FunctionType>(T)) {
         llvm::SmallVector<llvm::Type*, 8> params;
         for (auto* P : FT->params())
@@ -810,6 +887,55 @@ llvm::Value* Retyper::recreate(llvm::Instruction& I, llvm::IRBuilder<>& B,
         // Plain, legal in SPIR-V; it shows up now that the device runtime has
         // code like `-dsdx` in it (the texture mip selection).
         return B.CreateFNeg(arg(0), I.getName());
+    case Instruction::AtomicRMW: {
+        // The device runtime's counter/flag updates.  The pointer operand has
+        // to be mapped like any other (an earlier alloca may have become an
+        // arena allocation), which is exactly why this case has to exist here:
+        // the rewriter used to bail out on it, so the *whole device module*
+        // could not be retyped.
+        auto& AR = cast<AtomicRMWInst>(I);
+        SyncScope::ID SS = AR.getSyncScopeID();
+        AtomicOrdering Order = AR.getOrdering();
+        {
+            const char* e = getenv("OSL_VULKAN_LLVM_SPIRV");
+            if (e && e[0] && e[0] != '0') {
+                // The backend turns LLVM's default (system) scope into the
+                // SPIR-V `CrossDevice` scope, which Vulkan does not have.
+                // `device` is the widest scope Vulkan allows, and it is what
+                // these atomics (wave counters in the arena, which every
+                // invocation shares) mean.
+                SS = M.getContext().getOrInsertSyncScopeID("device");
+                // Vulkan refuses a relaxed atomic that carries a storage-class
+                // memory-semantics bit, and the backend always adds UniformMemory
+                // for a storage-buffer pointer.  Acquire-release is the cheapest
+                // ordering that satisfies it, and these are single-word counters
+                // where the extra fence costs nothing that matters.
+                if (Order == AtomicOrdering::Monotonic
+                    || Order == AtomicOrdering::Unordered)
+                    Order = AtomicOrdering::AcquireRelease;
+            }
+        }
+        AtomicRMWInst* NA
+            = B.CreateAtomicRMW(AR.getOperation(), arg(0), arg(1), AR.getAlign(),
+                                Order, SS);
+        if (I.hasName())
+            NA->setName(I.getName());
+        return NA;
+    }
+    case Instruction::AtomicCmpXchg: {
+        auto& AC = cast<AtomicCmpXchgInst>(I);
+        AtomicCmpXchgInst* NC2
+            = B.CreateAtomicCmpXchg(arg(0), arg(1), arg(2), AC.getAlign(),
+                                    AC.getSuccessOrdering(),
+                                    AC.getFailureOrdering(), AC.getSyncScopeID());
+        if (I.hasName())
+            NC2->setName(I.getName());
+        return NC2;
+    }
+    case Instruction::Fence: {
+        auto& FI = cast<FenceInst>(I);
+        return B.CreateFence(FI.getOrdering(), FI.getSyncScopeID());
+    }
     default:
         log += std::string("unsupported instruction: ") + I.getOpcodeName()
                + "\n";
@@ -919,6 +1045,11 @@ bool Retyper::run(std::string& log)
 
     vulkan_set_module_target(M);
 
+    // Capture the arena before the globals are retyped below: a rebuilt global
+    // is a different object, and arenaBase() has to hand out the new one.
+    m_arena_global = M.getGlobalVariable("osl_vk_arena");
+    m_phys_base    = M.getFunction("osl_vk_phys_base");
+
     // 1. Retype globals (external ones can be mutated in place).
     std::vector<GlobalVariable*> gvs;
     for (auto& G : M.globals())
@@ -930,7 +1061,15 @@ bool Retyper::run(std::string& log)
         // now takes a storage-buffer pointer.  (This is how the device runtime's
         // constant Vec3 tables broke llvm.memcpy: the declaration was rebuilt
         // as .p1.p1 while the global it points at was still .p0.)
-        unsigned NASA = (G->getAddressSpace() == 0) ? 1u : G->getAddressSpace();
+        unsigned NASA = (G->getAddressSpace() == 0 || G->getAddressSpace() == 1)
+                            ? device_pointer_as()
+                            : G->getAddressSpace();
+        // The arena is the one global that must not be rebuilt: it already lives
+        // in the storage-buffer class with the type the backend decorates, and a
+        // rebuilt copy would land next to the original as a second variable with
+        // the very same descriptor binding.
+        if (G->getName() == "osl_vk_arena" && NASA == G->getAddressSpace())
+            continue;
         if (NT == G->getValueType() && NASA == G->getAddressSpace())
             continue;
         if (G->isDeclaration()) {
@@ -996,6 +1135,14 @@ bool Retyper::run(std::string& log)
         NF->copyAttributesFrom(F);
         NF->setCallingConv(F->getCallingConv());
         NF->setVisibility(F->getVisibility());
+        // Function metadata is how the backend learns the workgroup size: clspv
+        // reads `reqd_work_group_size`, and the SPIR-V emitter turns it into
+        // OpExecutionMode LocalSize.  A rebuilt function starts with none, and
+        // a compute entry point without a local size is rejected outright.
+        SmallVector<std::pair<unsigned, MDNode*>, 8> mds;
+        F->getAllMetadata(mds);
+        for (auto& md : mds)
+            NF->addMetadata(md.first, *md.second);
         for (unsigned i = 0; i < F->arg_size(); ++i) {
             NF->getArg(i)->setName(F->getArg(i)->getName());
             m_values[F->getArg(i)] = NF->getArg(i);
@@ -1303,9 +1450,368 @@ static void run_simplify_cfg (llvm::Module& M)
 
     llvm::FunctionPassManager fpm;
     fpm.addPass(llvm::SimplifyCFGPass());
+    // The shader IR the runtime generates has cycles with more than one entry
+    // (the group/loop code carries several ways into the same body).  A Vulkan
+    // SPIR-V module cannot express those at all: every cycle has to become a
+    // loop with one header, and the backend structurizer can only fail on an
+    // irreducible region.  fix-irreducible turns each such region into a single
+    // loop driven by a switch, which is exactly the shape the structurizer (and
+    // so Vulkan) accepts.
+    fpm.addPass(llvm::FixIrreduciblePass());
     for (auto& F : M)
         if (!F.isDeclaration())
             fpm.run(F, fam);
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan ABI half of the shaping: the arena has to turn from a kernel argument
+// into one storage-buffer variable, because
+//   * a Vulkan compute entry point may not take arguments (OpEntryPoint lists
+//     the function's arguments, and the validator requires none), and
+//   * the pointer the arena argument carried was `CrossWorkgroup` in address
+//     space 1, which Vulkan does not have at all.
+// With the buffer as a global the kernels become argument lists of length
+// zero, and the whole arena -- ShadeBlock, closure pool, bump allocations -- is
+// reached through that one decorated variable, which is exactly the layout the
+// host already binds (set 0, binding 0).
+//
+// The thread index comes from the OpenCL builtin the device runtime calls
+// (`get_global_id`); the Vulkan flavor lowers `llvm.spv.thread.id` to a read of
+// the GlobalInvocationId builtin instead.
+// ---------------------------------------------------------------------------
+
+/// The arena buffer, as a byte block.  The host allocates it (OSL_VULKAN_BUFFER_MB,
+/// 64 MiB by default), so the declared size only has to be large enough for
+/// offsets into it to be in range.
+static llvm::GlobalVariable* ensure_arena_global (llvm::Module& M)
+{
+    using namespace llvm;
+    if (auto* G = M.getGlobalVariable("osl_vk_arena"))
+        return G;
+
+    LLVMContext& C = M.getContext();
+    Type* i8t      = Type::getInt8Ty(C);
+    ArrayType* arr = ArrayType::get(i8t, 268435456ll);
+    StructType* st = StructType::get(C, std::vector<Type*>({ arr }));
+
+    auto* GV = new GlobalVariable(M, st, /*isConstant=*/false,
+                                  GlobalValue::InternalLinkage,
+                                  PoisonValue::get(st), "osl_vk_arena", nullptr,
+                                  GlobalVariable::NotThreadLocal, 11);
+    GV->setAlignment(llvm::Align(16));
+
+    // `Block` is added by the backend itself for a StorageBuffer struct
+    // (SPIRVModuleAnalysis infers the explicit layout); set and binding are not.
+    auto i32 = Type::getInt32Ty(C);
+    auto deco_pair = [&](unsigned kind, unsigned value) {
+        return MDNode::get(C, { ConstantAsMetadata::get(ConstantInt::get(i32, kind)),
+                                ConstantAsMetadata::get(
+                                    ConstantInt::get(i32, value)) });
+    };
+    // Decoration::DescriptorSet = 34, Decoration::Binding = 33.
+    MDNode* list = MDNode::get(C, { deco_pair(34, 0), deco_pair(33, 0) });
+    GV->setMetadata("spirv.Decorations", list);
+    return GV;
+}
+
+
+/// The push-constant slot the host fills with the arena buffer's device
+/// address (`vkGetBufferDeviceAddress`).
+static const char* kArenaAddrGlobal = "osl_vk_arena_addr";
+
+static llvm::GlobalVariable* ensure_arena_addr_global (llvm::Module& M)
+{
+    using namespace llvm;
+    if (auto* G = M.getGlobalVariable(kArenaAddrGlobal))
+        return G;
+    for (auto& G : M.globals())
+        if (G.getName().starts_with(kArenaAddrGlobal)
+            && !G.getName().contains(".vulkan"))
+            return &G;
+    LLVMContext& C  = M.getContext();
+    StructType* st  = StructType::get(C, std::vector<Type*>({ Type::getInt64Ty(C) }));
+    // Address space 13 is the push-constant storage class; the backend adds the
+    // `Block` and `Offset` decorations a Vulkan push-constant struct needs.
+    auto* GV = new GlobalVariable(M, st, /*isConstant=*/false,
+                                  GlobalValue::InternalLinkage,
+                                  PoisonValue::get(st), kArenaAddrGlobal, nullptr,
+                                  GlobalVariable::NotThreadLocal, 13);
+    GV->setAlignment(llvm::Align(8));
+    return GV;
+}
+
+
+/// `ptr addrspace(14) osl_vk_phys_base()` -- the arena's base as a *physical*
+/// pointer, derived from the device address the host pushes.
+///
+/// Vulkan's logical addressing model gives a descriptor pointer no address, so
+/// `OpConvertPtrToU` (which OSL's pool-offset arithmetic compiles to) is only
+/// legal on the physical-storage-buffer class, and that class can only be
+/// produced by `OpConvertUToPtr` from a 64-bit address.  The host has one
+/// (`vkGetBufferDeviceAddress`) and hands it over in a push constant; from this
+/// pointer on, everything the module does is expressed in addrspace(14) and the
+/// buffer-device-address feature makes it valid.
+static llvm::Function* ensure_phys_base_fn (llvm::Module& M)
+{
+    using namespace llvm;
+    if (auto* F = M.getFunction("osl_vk_phys_base"))
+        if (!F->isDeclaration())
+            return F;
+
+    LLVMContext& C     = M.getContext();
+    Type* ptr14        = PointerType::get(C, 14);
+    FunctionType* fty  = FunctionType::get(ptr14, /*isVarArg=*/false);
+    auto* F = Function::Create(fty, GlobalValue::InternalLinkage, "osl_vk_phys_base",
+                               &M);
+    BasicBlock* BB = BasicBlock::Create(C, "entry", F);
+    IRBuilder<> B(BB);
+    GlobalVariable* G = ensure_arena_addr_global(M);
+    // Load the block whole and pick the slot out of it: a zero-offset GEP on a
+    // logical pointer is selected as an OpBitcast between two pointer types,
+    // and Vulkan's logical addressing forbids that.
+    Value* block = B.CreateLoad(cast<StructType>(G->getValueType()), G);
+    cast<LoadInst>(block)->setAlignment(Align(8));
+    Value* addr = B.CreateExtractValue(block, 0);
+    B.CreateRet(B.CreateIntToPtr(addr, ptr14));
+    return F;
+}
+
+
+/// Rewrite every use of the descriptor-bound arena global into the physical base.
+///
+/// After this the module declares no storage-buffer variable at all: the only
+/// link to the buffer is its device address, which is how a physical-addressing
+/// module reaches its data.  Returns the number of uses rewritten.
+static int physical_arena_base (llvm::Module& M)
+{
+    using namespace llvm;
+    Function* base = ensure_phys_base_fn(M);
+
+    std::vector<GlobalVariable*> arenas;
+    for (auto& G : M.globals())
+        if (G.getAddressSpace() == 11 && G.getName().contains("osl_vk_arena")
+            && !G.getName().contains("_addr"))
+            arenas.push_back(&G);
+
+    std::map<Function*, Value*> per_fn;
+    int n = 0;
+    for (auto* A : arenas) {
+        std::vector<std::pair<Instruction*, Value*>> todo;
+        for (auto* U : A->users())
+            if (auto* I = dyn_cast<Instruction>(U))
+                todo.push_back({ I, nullptr });
+        for (auto& t : todo) {
+            Instruction* I = t.first;
+            Function* F    = I->getFunction();
+            Value* P       = nullptr;
+            auto it        = per_fn.find(F);
+            if (it != per_fn.end())
+                P = it->second;
+            else {
+                IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
+                P = B.CreateCall(base, ArrayRef<Value*>(), "osl_vk_phys_base");
+                per_fn[F] = P;
+            }
+            I->replaceUsesOfWith(A, P);
+            ++n;
+        }
+    }
+    for (auto* A : arenas)
+        if (A->use_empty() && !A->isDeclaration())
+            A->eraseFromParent();
+    return n;
+}
+
+
+/// `ptr addrspace(14) osl_vk_phys_null()` -- a null physical pointer, made at
+/// run time.
+///
+/// SPIR-V has no null constant for the physical-storage-buffer class
+/// ("OpConstantNull cannot have a null value"), so the `ptr addrspace(14) null`
+/// that OSL's emitted comparisons produce has to be spelled `OpConvertUToPtr 0`
+/// inside a function instead.  NoFolder keeps the builder from folding that
+/// straight back into the null constant that started the problem.
+static llvm::Function* ensure_phys_null_fn (llvm::Module& M)
+{
+    using namespace llvm;
+    if (auto* F = M.getFunction("osl_vk_phys_null"))
+        if (!F->isDeclaration())
+            return F;
+
+    LLVMContext& C    = M.getContext();
+    Type* ptr14       = PointerType::get(C, 14);
+    FunctionType* fty = FunctionType::get(ptr14, /*isVarArg=*/false);
+    auto* F = Function::Create(fty, GlobalValue::InternalLinkage, "osl_vk_phys_null",
+                               &M);
+    BasicBlock* BB = BasicBlock::Create(C, "entry", F);
+    IRBuilder<ConstantFolder> B(BB);
+    Value* zero = ConstantInt::get(Type::getInt64Ty(C), 0);
+    B.CreateRet(B.CreateIntToPtr(zero, ptr14));
+    return F;
+}
+
+
+/// Replace null physical-pointer constants with calls to `osl_vk_phys_null`.
+static int physical_null_constants (llvm::Module& M)
+{
+    using namespace llvm;
+    Function* nullfn = ensure_phys_null_fn(M);
+    int n = 0;
+    for (auto& F : M) {
+        if (F.isDeclaration() || F.getName() == nullfn->getName())
+            continue;
+        Value* P = nullptr;
+        for (auto& BB : F) {
+            for (auto& I : BB) {
+                for (unsigned i = 0; i < I.getNumOperands(); ++i) {
+                    auto* C = dyn_cast<ConstantPointerNull>(I.getOperand(i));
+                    if (!C || cast<PointerType>(C->getType())->getAddressSpace() != 14)
+                        continue;
+                    if (!P) {
+                        IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+                        P = B.CreateCall(nullfn, ArrayRef<Value*>(), "osl_vk_phys_null");
+                    }
+                    I.setOperand(i, P);
+                    ++n;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+
+/// Turn the arena kernel argument into a use of the arena global, and leave the
+/// entry point with an empty parameter list.
+static int globalize_arena_kernels (llvm::Module& M)
+{
+    using namespace llvm;
+    GlobalVariable* GV = nullptr;
+
+    std::vector<Function*> todo;
+    for (auto& F : M)
+        if (!F.isDeclaration()
+            && (F.getCallingConv() == CallingConv::SPIR_KERNEL
+                || F.hasFnAttribute("hlsl.shader")))
+            todo.push_back(&F);
+
+    int n = 0;
+    for (auto* F : todo) {
+        if (F->arg_size() != 1)
+            continue;
+        auto* PT = dyn_cast<PointerType>(F->getArg(0)->getType());
+        if (!PT || PT->getAddressSpace() != 11)
+            continue;
+
+        if (!GV)
+            GV = ensure_arena_global(M);
+        F->getArg(0)->replaceAllUsesWith(GV);
+
+        FunctionType* NFT = FunctionType::get(Type::getVoidTy(M.getContext()),
+                                              /*isVarArg=*/false);
+        Function* NF     = Function::Create(NFT, F->getLinkage(), F->getAddressSpace(),
+                                           F->getName() + ".entry", &M);
+        NF->copyAttributesFrom(F);
+        NF->setCallingConv(F->getCallingConv());
+        NF->setVisibility(F->getVisibility());
+        SmallVector<std::pair<unsigned, MDNode*>, 8> mds;
+        F->getAllMetadata(mds);
+        for (auto& md : mds)
+            NF->addMetadata(md.first, *md.second);
+
+        // The blocks move over as they are: every instruction already refers to
+        // the global instead of the argument.
+        while (!F->empty()) {
+            BasicBlock& BB = F->front();
+            BB.removeFromParent();
+            BB.insertInto(NF);
+        }
+        std::string name = F->getName().str();
+        F->eraseFromParent();
+        NF->setName(name);
+        ++n;
+    }
+    return n;
+}
+
+
+/// `get_global_id(dim)` -> the GlobalInvocationId builtin.
+static int rewrite_global_id (llvm::Module& M)
+{
+    using namespace llvm;
+    Type* i32t = Type::getInt32Ty(M.getContext());
+    Function* TID = nullptr;
+
+    std::vector<Function*> fns;
+    for (auto& F : M)
+        if (F.isDeclaration()
+            && StringRef(F.getName()).starts_with("_Z13get_global_id"))
+            fns.push_back(&F);
+
+    int n = 0;
+    for (auto* F : fns) {
+        if (!TID)
+            TID = Intrinsic::getOrInsertDeclaration(&M, Intrinsic::spv_thread_id,
+                                                    { i32t });
+        std::vector<CallInst*> calls;
+        for (auto* U : F->users())
+            if (auto* CI = dyn_cast<CallInst>(U))
+                if (CI->getCalledFunction() == F)
+                    calls.push_back(CI);
+        for (auto* CI : calls) {
+            IRBuilder<> B(CI);
+            Value* id = B.CreateCall(
+                TID, { CI->arg_size() ? CI->getArgOperand(0) : B.getInt32(0) });
+            if (CI->getType() != id->getType())
+                id = B.CreateZExt(id, CI->getType());
+            CI->replaceAllUsesWith(id);
+            CI->eraseFromParent();
+            ++n;
+        }
+        if (F->use_empty())
+            F->eraseFromParent();
+    }
+    return n;
+}
+
+
+/// Pointers into the arena are stored inside the arena itself (the closure
+/// pool's cursor, sg.Ci, layer handles).  Vulkan only allows that with the
+/// VariablePointersStorageBuffer capability, which in turns needs the device
+/// feature of the same name.  LLVM emits the capability itself when a
+/// function-scope variable holds a storage-buffer pointer, so declaring one
+/// (unused) is enough -- and unlike patching the binary it keeps the module
+/// verifiable by every tool that reads it.
+static void declare_variable_pointers (llvm::Module& M)
+{
+    using namespace llvm;
+    for (auto& F : M) {
+        if (F.isDeclaration() || F.empty())
+            continue;
+        IRBuilder<> B(&F.getEntryBlock(), F.getEntryBlock().begin());
+        AllocaInst* A = B.CreateAlloca(PointerType::get(M.getContext(), 11),
+                                       nullptr, "osl_vk_ptr_probe");
+        (void)A;
+        return;  // one declaration is enough: the capability is module-wide
+    }
+}
+
+
+/// Constants the front end materialised as globals are not storage buffers,
+/// and anything left in address space 11 without a descriptor would be
+/// rejected.  After the arena is the only buffer, whatever is still unused can
+/// simply go.
+static int drop_unused_globals (llvm::Module& M)
+{
+    std::vector<llvm::GlobalVariable*> dead;
+    for (auto& G : M.globals())
+        if (G.hasLocalLinkage() && !G.isDeclaration() && G.use_empty()
+            && G.getName() != "osl_vk_arena")
+            dead.push_back(&G);
+    int n = (int)dead.size();
+    for (auto* G : dead)
+        G->eraseFromParent();
+    return n;
 }
 
 void vulkan_set_module_target (llvm::Module& M)
@@ -1321,6 +1827,1470 @@ void vulkan_set_module_target (llvm::Module& M)
 #endif
     M.setDataLayout(kSpirv64DataLayout);
 }
+
+/// The device runtime calls the C maths functions by their mangled names
+/// (`_Z3sinf`) because it is C++ compiled for the device.  A declaration the
+/// module never defines makes the backend set OpCapability Linkage, which
+/// Vulkan does not allow, so the two that show up are mapped onto intrinsics
+/// the backend lowers itself.
+static int rewrite_libm_calls (llvm::Module& M)
+{
+    using namespace llvm;
+    static const struct {
+        const char* name;
+        Intrinsic::ID id;
+    } kMap[] = {
+        { "_Z3sinf", Intrinsic::sin },
+        { "_Z3cosf", Intrinsic::cos },
+        { "_Z4sqrtf", Intrinsic::sqrt },
+        { "_Z4fabsf", Intrinsic::fabs },
+        { "_Z5floorf", Intrinsic::floor },
+        { "_Z4ceilf", Intrinsic::ceil },
+        { "_Z3expf", Intrinsic::exp },
+        { "_Z4logf", Intrinsic::log },
+    };
+
+    int n = 0;
+    for (auto& entry : kMap) {
+        Function* F = M.getFunction(entry.name);
+        if (!F)
+            continue;
+        Function* I = nullptr;
+        std::vector<CallInst*> calls;
+        for (auto* U : F->users())
+            if (auto* CI = dyn_cast<CallInst>(U))
+                if (CI->getCalledFunction() == F && CI->arg_size() == 1
+                    && CI->getType()->isFloatTy())
+                    calls.push_back(CI);
+        for (auto* CI : calls) {
+            if (!I)
+                I = Intrinsic::getOrInsertDeclaration(&M, entry.id,
+                                                      { Type::getFloatTy(M.getContext()) });
+            IRBuilder<> B(CI);
+            CI->replaceAllUsesWith(B.CreateCall(I, { CI->getArgOperand(0) }));
+            CI->eraseFromParent();
+            ++n;
+        }
+        if (F->use_empty())
+            F->eraseFromParent();
+    }
+    return n;
+}
+
+
+/// The backend turns a `llvm.spv.gep` whose first argument is `true` into
+/// `OpInBoundsPtrAccessChain`, and that instruction needs the `Addresses`
+/// capability, which Vulkan does not have.  The flag is the intrinsic's own
+/// inbounds bit, so it is simply turned off; the pointers involved are byte
+/// offsets into the arena, which are never "in bounds" in the LLVM sense anyway.
+static int clear_spv_gep_inbounds (llvm::Module& M)
+{
+    using namespace llvm;
+    int n = 0;
+    for (auto& F : M) {
+        if (!F.isDeclaration()
+            || !StringRef(F.getName()).starts_with("llvm.spv.gep"))
+            continue;
+        std::vector<CallInst*> calls;
+        for (auto* U : F.users())
+            if (auto* CI = dyn_cast<CallInst>(U))
+                if (CI->getCalledFunction() == &F && CI->arg_size() >= 1)
+                    if (auto* C = dyn_cast<ConstantInt>(CI->getArgOperand(0)))
+                        if (C->isOne())
+                            calls.push_back(CI);
+        for (auto* CI : calls) {
+            CI->setArgOperand(0, ConstantInt::getFalse(M.getContext()));
+            ++n;
+        }
+    }
+    return n;
+}
+
+
+/// A `memset` with a constant length and a constant fill byte is lowered by the
+/// backend's instruction selector into a synthesised module-scope
+/// `[N x i8]` variable in the UniformConstant storage class, decorated
+/// `Constant` -- the Kernel spelling of read-only memory, which Vulkan refuses
+/// (VUID-08737).  It is the same construct clang emits for its constant pools,
+/// just manufactured during codegen, so it cannot be removed after the fact.
+/// The clear is expanded here instead: the module has no constant-length
+/// `memset` that Vulkan would accept, and a few dozen stores are cheaper than
+/// an unbuildable module.
+static int lower_constant_memsets (llvm::Module& M)
+{
+    using namespace llvm;
+    int n = 0;
+    std::vector<CallInst*> calls;
+
+    for (auto& F : M) {
+        if (F.isDeclaration() && StringRef(F.getName()).starts_with("llvm.memset"))
+            for (auto* U : F.users())
+                if (auto* CI = dyn_cast<CallInst>(U))
+                    if (CI->arg_size() >= 4
+                        && isa<ConstantInt>(CI->getArgOperand(2))
+                        && isa<ConstantInt>(CI->getArgOperand(3)))
+                        calls.push_back(CI);
+    }
+
+    for (auto* CI : calls) {
+        uint64_t len   = cast<ConstantInt>(CI->getArgOperand(2))->getZExtValue();
+        uint8_t fill   = (uint8_t)cast<ConstantInt>(CI->getArgOperand(1))
+                             ->getZExtValue();
+        Value* dst     = CI->getArgOperand(0);
+        unsigned align = 1;
+        if (auto* mem = dyn_cast<MemIntrinsic>(CI)) {
+            if (llvm::MaybeAlign ai = mem->getDestAlign()) {
+                if (ai->value() > 0)
+                    align = ai->value();
+            }
+        }
+        IRBuilder<> B(CI);
+        Type* i8  = B.getInt8Ty();
+        Type* i32 = B.getInt32Ty();
+        if ((len % 4) == 0 && align >= 4) {
+            uint32_t pattern = (uint32_t)fill * 0x01010101u;
+            Constant* val    = ConstantInt::get(i32, pattern);
+            for (uint64_t k = 0; k < len; k += 4) {
+                Value* p = k ? B.CreateGEP(i32, dst, B.getInt64(k / 4)) : dst;
+                B.CreateStore(val, p)->setAlignment(Align(4));
+            }
+        } else {
+            Constant* val = ConstantInt::get(i8, fill);
+            for (uint64_t k = 0; k < len; ++k) {
+                Value* p = k ? B.CreateGEP(i8, dst, B.getInt64(k)) : dst;
+                B.CreateStore(val, p)->setAlignment(Align(align));
+            }
+        }
+        CI->eraseFromParent();
+        ++n;
+    }
+    return n;
+}
+
+/// The same problem, one instruction along: a `memcpy` whose length is an
+/// operand becomes `OpCopyMemorySized`, which needs the `Addresses` capability
+/// (or `SPV_KHR_untyped_pointers`) that Vulkan refuses.  `OpCopyMemory` is only
+/// legal when both operands have the same static size, so a fixed-length copy
+/// is expanded into loads and stores, which needs no capability at all.
+static int lower_constant_memcpys (llvm::Module& M)
+{
+    using namespace llvm;
+    int n = 0;
+    std::vector<CallInst*> calls;
+
+    for (auto& F : M) {
+        if (!F.isDeclaration())
+            continue;
+        StringRef name = F.getName();
+        if (!name.starts_with("llvm.memcpy") && !name.starts_with("llvm.memmove"))
+            continue;
+        for (auto* U : F.users())
+            if (auto* CI = dyn_cast<CallInst>(U))
+                if (CI->arg_size() >= 4
+                    && isa<ConstantInt>(CI->getArgOperand(2)))
+                    calls.push_back(CI);
+    }
+
+    for (auto* CI : calls) {
+        uint64_t len   = cast<ConstantInt>(CI->getArgOperand(2))->getZExtValue();
+        Value* dst     = CI->getArgOperand(0);
+        Value* src     = CI->getArgOperand(1);
+        unsigned dalign = 1, salign = 1;
+        if (auto* mem = dyn_cast<MemIntrinsic>(CI)) {
+            if (llvm::MaybeAlign ai = mem->getDestAlign()) {
+                if (ai->value() > 0)
+                    dalign = ai->value();
+            }
+            if (auto* mt = dyn_cast<MemTransferInst>(CI)) {
+                if (llvm::MaybeAlign ai = mt->getSourceAlign()) {
+                    if (ai->value() > 0)
+                        salign = ai->value();
+                }
+            }
+        }
+        IRBuilder<> B(CI);
+        Type* i8  = B.getInt8Ty();
+        Type* ty  = nullptr;
+        unsigned step = 0, al = 1;
+        if ((len % 8) == 0 && dalign >= 8 && salign >= 8) {
+            ty   = B.getInt64Ty();
+            step = 8;
+            al   = 8;
+        } else if ((len % 4) == 0 && dalign >= 4 && salign >= 4) {
+            ty   = B.getInt32Ty();
+            step = 4;
+            al   = 4;
+        } else {
+            ty   = i8;
+            step = 1;
+            al   = std::min(dalign, salign);
+        }
+        for (uint64_t k = 0; k < len; k += step) {
+            Value* dp = k ? B.CreateGEP(ty, dst, B.getInt64(k / step)) : dst;
+            Value* sp = k ? B.CreateGEP(ty, src, B.getInt64(k / step)) : src;
+            Value* v  = B.CreateLoad(ty, sp);
+            B.CreateStore(v, dp)->setAlignment(Align(al));
+        }
+        CI->eraseFromParent();
+        ++n;
+    }
+    return n;
+}
+
+
+/// Copies whose length only the shader knows are the one thing that cannot be
+/// expressed without `SPV_KHR_untyped_pointers` (`OpCopyMemorySized` takes untyped
+/// pointers), and a Vulkan 1.2 driver is not required to offer that extension --
+/// the Intel UHD this is developed on does not.  The device runtime copies a
+/// closure tree of a runtime size, so the length cannot be folded into a constant
+/// either.  A byte loop is the portable way out: it needs nothing but loads and
+/// stores, which the rest of the shape work already makes legal.
+static int lower_dynamic_memcpys (llvm::Module& M)
+{
+    using namespace llvm;
+    int n = 0;
+    std::vector<CallInst*> calls;
+
+    for (auto& F : M) {
+        if (!F.isDeclaration())
+            continue;
+        StringRef name = F.getName();
+        if (!name.starts_with("llvm.memcpy") && !name.starts_with("llvm.memmove"))
+            continue;
+        for (auto* U : F.users())
+            if (auto* CI = dyn_cast<CallInst>(U))
+                if (CI->arg_size() >= 4
+                    && !isa<ConstantInt>(CI->getArgOperand(2)))
+                    calls.push_back(CI);
+    }
+
+    for (auto* CI : calls) {
+        Value* dst = CI->getArgOperand(0);
+        Value* src = CI->getArgOperand(1);
+        Value* len = CI->getArgOperand(2);
+        if (!dst->getType()->isPointerTy() || !src->getType()->isPointerTy()
+            || !len->getType()->isIntegerTy())
+            continue;
+
+        Function* fn     = CI->getFunction();
+        LLVMContext& ctx = M.getContext();
+        BasicBlock* head = CI->getParent();
+        BasicBlock* tail = head->splitBasicBlock(CI, "dynmemcpy.tail");
+        // The split left an unconditional branch to `tail`; the loop is built
+        // in front of it.
+        BasicBlock* pre = BasicBlock::Create(ctx, "dynmemcpy.pre", fn, tail);
+        head->getTerminator()->eraseFromParent();
+        IRBuilder<> B(head);
+        Value* zero = B.getInt64(0);
+        B.CreateBr(pre);
+
+        IRBuilder<> BP(pre);
+        Type* i8t = BP.getInt8Ty();
+        Type* i64 = BP.getInt64Ty();
+        BasicBlock* cond = BasicBlock::Create(ctx, "dynmemcpy.cond", fn, tail);
+        BasicBlock* body = BasicBlock::Create(ctx, "dynmemcpy.body", fn, tail);
+        BP.CreateBr(cond);
+
+        IRBuilder<> BC(cond);
+        PHINode* idx = BC.CreatePHI(i64, 2, "dynmemcpy.i");
+        idx->addIncoming(zero, pre);
+        Value* done = BC.CreateICmpUGE(idx, len);
+        BC.CreateCondBr(done, tail, body);
+
+        IRBuilder<> BB(body);
+        Value* sp = BB.CreateGEP(i8t, src, idx);
+        Value* dp = BB.CreateGEP(i8t, dst, idx);
+        BB.CreateStore(BB.CreateLoad(i8t, sp), dp);
+        Value* next = BB.CreateAdd(idx, BB.getInt64(1));
+        idx->addIncoming(next, body);
+        BB.CreateBr(cond);
+
+        CI->eraseFromParent();
+        ++n;
+    }
+    return n;
+}
+
+
+/// A byte offset is accumulated one GEP at a time in OSL's generated code, and
+/// the backend turns each of those into an `OpPtrAccessChain`.  Chained chains
+/// are the problem: the intermediate pointer is an element pointer, whose type
+/// cannot carry `ArrayStride`, so the second chain is refused even though both
+/// halves are evaluated on an array.  Folding the chain into one GEP keeps a
+/// single dynamic index per base pointer -- and the base of that index is then
+/// a variable, an argument or a loaded pointer, which the backend is free to
+/// reinterpret as an array pointer.
+namespace {
+
+/// Recognise the byte-stepping shape clang emits: `[1 x i8]` (or plain `i8`)
+/// with a constant leading zero and a single dynamic byte index.
+bool byte_gep_shape (llvm::GetElementPtrInst* gep, llvm::Value*& index)
+{
+    using namespace llvm;
+    if (gep->hasAllConstantIndices())
+        return false;
+    Type* src = gep->getSourceElementType();
+    if (src->isIntegerTy(8)) {
+        if (gep->getNumIndices() != 1)
+            return false;
+        index = gep->getOperand(1);
+        return index->getType()->isIntegerTy();
+    }
+    auto* arr = dyn_cast<ArrayType>(src);
+    if (!arr || !arr->getElementType()->isIntegerTy(8)
+        || gep->getNumIndices() != 2)
+        return false;
+    if (auto* c = dyn_cast<ConstantInt>(gep->getOperand(1)))
+        if (c->isZero()) {
+            index = gep->getOperand(2);
+            return index->getType()->isIntegerTy();
+        }
+    return false;
+}
+
+}  // namespace
+
+
+static int fold_chained_byte_geps (llvm::Module& M)
+{
+    using namespace llvm;
+    int n = 0;
+    bool changed = true;
+    std::vector<GetElementPtrInst*> geps;
+    while (changed) {
+        changed = false;
+        geps.clear();
+        for (auto& F : M)
+            for (auto& BB : F)
+                for (auto& I : BB)
+                    if (auto* GEP = dyn_cast<GetElementPtrInst>(&I)) {
+                        Value* idx = nullptr;
+                        if (!byte_gep_shape(GEP, idx))
+                            continue;
+                        auto* inner = dyn_cast<GetElementPtrInst>(
+                            GEP->getPointerOperand());
+                        if (!inner)
+                            continue;
+                        Value* iidx = nullptr;
+                        if (byte_gep_shape(inner, iidx))
+                            geps.push_back(GEP);
+                    }
+        for (auto* GEP : geps) {
+            if (!GEP->getParent())
+                continue;
+            Value* idx = nullptr;
+            if (!byte_gep_shape(GEP, idx))
+                continue;
+            auto* inner = cast<GetElementPtrInst>(GEP->getPointerOperand());
+            Value* iidx = nullptr;
+            if (!byte_gep_shape(inner, iidx))
+                continue;
+            IRBuilder<> B(GEP);
+            if (iidx->getType() != idx->getType()) {
+                Type* ty = B.getInt64Ty();
+                iidx = B.CreateSExtOrTrunc(iidx, ty);
+                idx  = B.CreateSExtOrTrunc(idx, ty);
+            }
+            Value* sum  = B.CreateAdd(iidx, idx);
+            Type* src   = inner->getSourceElementType();
+            Value* base = inner->getPointerOperand();
+            Value* folded;
+            if (src->isIntegerTy(8))
+                folded = B.CreateGEP(src, base, sum);
+            else
+                folded = B.CreateGEP(src, base,
+                                     { B.getInt32(0), sum });
+            GEP->replaceAllUsesWith(folded);
+            GEP->eraseFromParent();
+            ++n;
+            changed = true;
+        }
+    }
+    return n;
+}
+
+
+/// Rewrite a GEP over an aggregate into a byte GEP.
+///
+/// clang canonicalises `arr[i]` as `getelementptr [sizeof(T) x i8], base, i`,
+/// and that shape survives the retyping, so the backend emits an
+/// `OpPtrAccessChain` whose pointee is an array type.  That is legal SPIR-V,
+/// and spirv-val accepts it, but the Intel driver (api 1.4.323) aborts inside
+/// `vkCreateComputePipelines` on exactly that chain -- a 1.5 KB module whose
+/// only unusual instruction is a chain over `[4 x i8]` reproduces it, while the
+/// same chain over `i8` builds fine.
+///
+/// The byte offset is the same arithmetic, so the chain can be rewritten as
+/// `getelementptr i8, base, offset`: the first index steps in units of the
+/// source element type, a trailing index into an array steps in units of the
+/// array element, and every struct field index has to be constant.
+static int scalarize_aggregate_geps (llvm::Module& M, int& skipped)
+{
+    using namespace llvm;
+    const DataLayout& dl = M.getDataLayout();
+    int n                = 0;
+    skipped              = 0;
+
+    std::vector<GetElementPtrInst*> work;
+    for (auto& F : M)
+        for (auto& BB : F)
+            for (auto& I : BB)
+                if (auto* G = dyn_cast<GetElementPtrInst>(&I))
+                    if (!G->getSourceElementType()->isIntegerTy(8))
+                        work.push_back(G);
+
+    for (auto* G : work) {
+        if (!G->getParent())
+            continue;
+        Type* cur       = G->getSourceElementType();
+        unsigned nidx   = G->getNumIndices();
+        int64_t cst     = 0;
+        Value* dyn      = nullptr;
+        int64_t dstride = 0;
+        bool ok         = true;
+        for (unsigned k = 0; k < nidx && ok; ++k) {
+            Value* iv = G->getOperand(k + 1);
+            bool last = (k + 1 == nidx);
+            auto* c   = dyn_cast<ConstantInt>(iv);
+            if (k == 0) {
+                // The first index walks the pointer itself.
+                int64_t esz = (int64_t)dl.getTypeAllocSize(cur);
+                if (c) {
+                    cst += c->getSExtValue() * esz;
+                } else if (last) {
+                    dyn     = iv;
+                    dstride = esz;
+                } else {
+                    ok = false;
+                }
+                continue;
+            }
+            if (auto* at = dyn_cast<ArrayType>(cur)) {
+                cur         = at->getElementType();
+                int64_t esz = (int64_t)dl.getTypeAllocSize(cur);
+                if (c) {
+                    cst += c->getSExtValue() * esz;
+                } else if (last) {
+                    dyn     = iv;
+                    dstride = esz;
+                } else {
+                    ok = false;
+                }
+                continue;
+            }
+            if (auto* st = dyn_cast<StructType>(cur)) {
+                if (!c) {
+                    ok = false;
+                    break;
+                }
+                unsigned fi = (unsigned)c->getZExtValue();
+                if (fi >= st->getNumElements()) {
+                    ok = false;
+                    break;
+                }
+                cst += (int64_t)dl.getStructLayout(st)->getElementOffset(fi);
+                cur = st->getElementType(fi);
+                continue;
+            }
+            ok = false;
+        }
+        if (!ok) {
+            ++skipped;
+            continue;
+        }
+
+        IRBuilder<> B(G);
+        Type* i64 = B.getInt64Ty();
+        Value* off = B.getInt64(cst);
+        if (dyn) {
+            Value* scaled = B.CreateMul(B.CreateSExtOrTrunc(dyn, i64),
+                                        B.getInt64(dstride));
+            off = cst ? B.CreateAdd(scaled, off) : scaled;
+        }
+        Value* NG = B.CreateGEP(B.getInt8Ty(), G->getPointerOperand(), off,
+                                G->getName());
+        cast<GetElementPtrInst>(NG)->setIsInBounds(false);
+        G->replaceAllUsesWith(NG);
+        G->eraseFromParent();
+        ++n;
+    }
+    return n;
+}
+
+
+/// Intel's SPIR-V compiler aborts on a pointer-access chain built on another one.
+///
+/// The backend turns a `getelementptr` into `OpPtrAccessChain`, so a GEP whose
+/// base pointer is itself the result of a GEP -- a struct member access followed
+/// by an array index, which is exactly what the arena allocator looks like --
+/// becomes an `OpPtrAccessChain` whose base is another `OpPtrAccessChain`.  On
+/// the Intel UHD driver (api 1.4.323) that is a 0xC0000005 inside
+/// `vkCreateComputePipelines`, independent of module size: a 43 KB module
+/// reproduces it, and replacing the second chain by an unrelated one makes it
+/// go away.
+///
+/// Running the intermediate address through an integer breaks the chain without
+/// changing the address: the driver folds `OpConvertPtrToU`/`OpConvertUToPtr`
+/// back into the same address arithmetic, and only the chained access chain --
+/// the thing that crashes it -- disappears.
+static llvm::Value* strip_pointer_cast (llvm::Value* v)
+{
+    using namespace llvm;
+    while (auto* op = dyn_cast<Operator>(v)) {
+        if (op->getNumOperands() != 1)
+            break;
+        unsigned oc = op->getOpcode();
+        if (oc != Instruction::BitCast && oc != Instruction::AddrSpaceCast)
+            break;
+        v = op->getOperand(0);
+    }
+    return v;
+}
+
+
+/// Express a GEP's offset from its base pointer as `constant + byte index`.
+///
+/// Two shapes are understood: all-constant indices (offset from the data
+/// layout), and the byte-stepping shape `byte_gep_shape` recognises, whose
+/// single dynamic index already is a byte count.  Anything else -- a dynamic
+/// index into an array of non-byte elements -- is left alone.
+static bool linear_byte_offset (llvm::GetElementPtrInst* gep,
+                                const llvm::DataLayout& dl,
+                                llvm::APInt& cst, llvm::Value*& dyn)
+{
+    using namespace llvm;
+    dyn = nullptr;
+    if (gep->hasAllConstantIndices()) {
+        APInt off(64, 0, /*signed=*/true);
+        if (!gep->accumulateConstantOffset(dl, off))
+            return false;
+        cst = off;
+        return true;
+    }
+    Value* idx = nullptr;
+    if (!byte_gep_shape(gep, idx))
+        return false;
+    cst = APInt(64, 0, /*signed=*/true);
+    dyn = idx;
+    return true;
+}
+
+
+/// Fold a chained GEP into one GEP whose base is the chain's root pointer.
+///
+/// Both halves contribute a byte offset that is either constant or already a
+/// byte index, so the sum is another byte offset: `getelementptr [1 x i8], root,
+/// 0, offset` produces exactly the address the two chains produced, with a
+/// single `OpPtrAccessChain` left for the backend.  The passes above this one
+/// (`widen_scalar_gep_elements`) made every byte element a one-element array
+/// precisely so that this offset is legal to express.
+///
+/// Remaining chains -- those whose offset is not linear -- fall back to running
+/// the intermediate address through an integer, which breaks the chain without
+/// changing the address.  That fallback is expensive on the Intel driver, so it
+/// should stay rare.
+static int flatten_chained_access_chains (llvm::Module& M)
+{
+    using namespace llvm;
+    const unsigned as = device_pointer_as();
+    const DataLayout& dl = M.getDataLayout();
+    int folded = 0, broken = 0;
+    for (auto& F : M) {
+        if (F.isDeclaration())
+            continue;
+        for (int round = 0; round < 8; ++round) {
+            std::vector<GetElementPtrInst*> chains;
+            for (auto& BB : F)
+                for (auto& I : BB)
+                    if (auto* GEP = dyn_cast<GetElementPtrInst>(&I)) {
+                        if (GEP->getPointerAddressSpace() != as
+                            || GEP->hasAllZeroIndices())
+                            continue;
+                        auto* base = dyn_cast<GetElementPtrInst>(
+                            strip_pointer_cast(GEP->getPointerOperand()));
+                        if (!base || base->getPointerAddressSpace() != as
+                            || !base->getParent())
+                            continue;
+                        chains.push_back(GEP);
+                    }
+            if (chains.empty())
+                break;
+            int done = 0;
+            for (auto* GEP : chains) {
+                auto* inner = dyn_cast<GetElementPtrInst>(
+                    strip_pointer_cast(GEP->getPointerOperand()));
+                if (!inner || !inner->getParent()
+                    || inner->getPointerAddressSpace() != as)
+                    continue;
+                APInt cin(64, 0, /*signed=*/true), cout(64, 0, /*signed=*/true);
+                Value* din = nullptr;
+                Value* dout = nullptr;
+                if (linear_byte_offset(inner, dl, cin, din)
+                    && linear_byte_offset(GEP, dl, cout, dout)) {
+                    IRBuilder<> B(GEP);
+                    Type* i64 = B.getInt64Ty();
+                    Value* total = B.getInt64(cin.getSExtValue()
+                                              + cout.getSExtValue());
+                    for (Value* d : { din, dout }) {
+                        if (!d)
+                            continue;
+                        Value* e = d->getType()->isIntegerTy(64)
+                                       ? d
+                                       : B.CreateSExt(d, i64);
+                        total = B.CreateAdd(total, e);
+                    }
+                    Type* arr = ArrayType::get(B.getInt8Ty(), 1);
+                    Value* root = inner->getPointerOperand();
+                    Value* p = B.CreateBitCast(
+                        root, PointerType::get(B.getContext(), as));
+                    Value* ng = B.CreateGEP(arr, p,
+                                            { B.getInt32(0), total },
+                                            "ac.flat");
+                    GEP->replaceAllUsesWith(
+                        B.CreateBitCast(ng, GEP->getType()));
+                    GEP->eraseFromParent();
+                    ++done;
+                    ++folded;
+                } else {
+                    Value* P = GEP->getPointerOperand();
+                    IRBuilder<> B(GEP);
+                    Value* addr = B.CreatePtrToInt(P, B.getInt64Ty(), "ac.int");
+                    Value* back = B.CreateIntToPtr(addr, P->getType(), "ac.ptr");
+                    GEP->setOperand(0, back);
+                    ++done;
+                    ++broken;
+                }
+            }
+            if (!done)
+                break;
+        }
+    }
+    if (getenv("OSL_VULKAN_LLVM_SPIRV_TRACE"))
+        fprintf(stderr, "[legalize-llvm] chained-access-chains folded=%d "
+                        "broken=%d\n", folded, broken);
+    return folded + broken;
+}
+
+
+/// Vulkan only permits `OpPtrAccessChain` -- the dynamic form the backend emits
+/// for a variable index -- when the pointee type of the base pointer carries
+/// `ArrayStride`.  A scalar pointee cannot be decorated, so every scalar-indexed
+/// GEP produces an access chain Vulkan refuses, while the backend decorates an
+/// array pointee by itself.  OSL addresses its buffers byte-wise (`i8*` GEPs),
+/// so those chains are every one of them.  Wrapping the element in a one-element
+/// array gives the identical byte offset and a legal access chain: the GEP
+/// becomes `[1 x i8]` with a leading zero index, and the backend stamps
+/// `ArrayStride 1` on the type.
+static int widen_scalar_gep_elements (llvm::Module& M)
+{
+    using namespace llvm;
+    int n = 0;
+    std::vector<GetElementPtrInst*> geps;
+    for (auto& F : M)
+        for (auto& BB : F)
+            for (auto& I : BB)
+                if (auto* GEP = dyn_cast<GetElementPtrInst>(&I))
+                    if (GEP->getSourceElementType()->isSingleValueType()
+                        && GEP->getNumIndices() == 1)
+                        geps.push_back(GEP);
+
+    for (auto* GEP : geps) {
+        Type* elt = GEP->getSourceElementType();
+        Type* arr = ArrayType::get(elt, 1);
+        Value* idx = GEP->getOperand(1);
+        Value* zero = ConstantInt::get(idx->getType(), 0);
+        IRBuilder<> B(GEP);
+        Value* ng = B.CreateGEP(arr, GEP->getPointerOperand(), { zero, idx });
+        GEP->replaceAllUsesWith(ng);
+        GEP->eraseFromParent();
+        ++n;
+    }
+    return n;
+}
+
+
+/// Device pointers are arena offsets.  OSL's addressing arithmetic is written
+/// as `ptrtoaddr(a) - ptrtoaddr(b)`, which the backend lowers to
+/// `OpConvertPtrToU` -- a Kernel/`Addresses` instruction Vulkan refuses -- and
+/// the reverse cast (`inttoptr`) lowers to `OpConvertUToPtr` of the same family.
+/// Both are rewritten here into plain index arithmetic on the arena: a
+/// `ptrtoaddr` of a GEP chain rooted at the arena global becomes the byte offset
+/// that chain denotes (the arena sits at binding 0, so its address is zero), and
+/// an `inttoptr` becomes a GEP from the arena by that many bytes.
+
+namespace {
+
+/// The terms of a byte offset into the arena: (index value, scale in bytes).
+using OffsetTerms = std::vector<std::pair<llvm::Value*, int64_t>>;
+
+bool collect_offset_terms (llvm::Value* v, llvm::Value*& root,
+                           OffsetTerms& terms)
+{
+    using namespace llvm;
+    v = v->stripPointerCasts();
+    if (auto* GV = dyn_cast<GlobalVariable>(v)) {
+        root = GV;
+        return true;
+    }
+    if (isa<ConstantPointerNull>(v)) {
+        root = nullptr;
+        return true;
+    }
+    auto* GEP = dyn_cast<GetElementPtrInst>(v);
+    if (!GEP)
+        return false;
+    if (!collect_offset_terms(GEP->getPointerOperand(), root, terms))
+        return false;
+    Type* src = GEP->getSourceElementType();
+    if (src->isIntegerTy(8) && GEP->getNumIndices() == 1 && GEP->getOperand(1)
+            ->getType()->isIntegerTy(64)) {
+        terms.push_back({ GEP->getOperand(1), 1 });
+        return true;
+    }
+    APInt cst(64, 0, true);
+    if (!GEP->accumulateConstantOffset(GEP->getModule()->getDataLayout(), cst))
+        return false;
+    terms.push_back(
+        { ConstantInt::get(Type::getInt64Ty(v->getContext()), cst.getSExtValue()),
+          1 });
+    return true;
+}
+
+}  // namespace
+
+
+static int rewrite_pointer_int_casts (llvm::Module& M)
+{
+    using namespace llvm;
+    int n = 0;
+    GlobalVariable* arena = M.getGlobalVariable("osl_vk_arena");
+
+    std::vector<PtrToAddrInst*> ptrtoaddr;
+    std::vector<IntToPtrInst*> inttoptr;
+    for (auto& F : M) {
+        for (auto& BB : F)
+            for (auto& I : BB) {
+                if (auto* P = dyn_cast<PtrToAddrInst>(&I))
+                    ptrtoaddr.push_back(P);
+                else if (auto* I2P = dyn_cast<IntToPtrInst>(&I))
+                    inttoptr.push_back(I2P);
+            }
+    }
+
+    for (auto* P : ptrtoaddr) {
+        Value* root = nullptr;
+        OffsetTerms terms;
+        if (!collect_offset_terms(P->getPointerOperand(), root, terms))
+            continue;
+        IRBuilder<> B(P);
+        Value* off = B.getInt64(0);
+        for (auto& t : terms) {
+            Value* idx = t.first;
+            if (!idx->getType()->isIntegerTy(64))
+                continue;  // only 64-bit index arithmetic is emitted here
+            Value* step = B.getInt64(t.second);
+            off = B.CreateAdd(off, B.CreateMul(idx, step));
+        }
+        P->replaceAllUsesWith(off);
+        P->eraseFromParent();
+        ++n;
+    }
+
+    if (arena)
+        for (auto* I2P : inttoptr) {
+            IRBuilder<> B(I2P);
+            Value* off = I2P->getOperand(0);
+            if (!off->getType()->isIntegerTy(64))
+                off = B.CreateSExtOrTrunc(off, B.getInt64Ty());
+            Value* p = B.CreateGEP(B.getInt8Ty(), arena, off);
+            I2P->replaceAllUsesWith(p);
+            I2P->eraseFromParent();
+            ++n;
+        }
+    return n;
+}
+
+
+/// A Vulkan module may not export symbols, and the backend decorates every
+/// externally visible definition with
+/// `OpDecorate ... LinkageAttributes "..." Export`, which pulls in the
+/// `Linkage` capability.  Everything here is already linked into one module,
+/// so nothing needs external linkage -- the entry points are entry points
+/// because of their execution model, not because they are exported.
+static int internalize_functions (llvm::Module& M)
+{
+    int n = 0;
+    for (auto& F : M) {
+        if (F.isDeclaration() || F.isIntrinsic() || F.hasLocalLinkage())
+            continue;
+        // The entry points have to stay externally visible.  The backend's
+        // "finalize shader linkage" pass (shader environment only) erases every
+        // definition that is trivially dead, and an internal entry point has no
+        // callers, so internalizing it deletes the kernel and then cascades
+        // through everything it called: the module comes out with no functions
+        // at all.
+        if (F.getCallingConv() == llvm::CallingConv::SPIR_KERNEL
+            || F.hasFnAttribute("hlsl.shader"))
+            continue;
+        F.setLinkage(llvm::GlobalValue::InternalLinkage);
+        ++n;
+    }
+    return n;
+}
+
+
+/// clang's SPIR-V front end materialises module-scope constant pools: an
+/// `llvm.spv.init.global` writes a value into a `[N x i8]` global, and the
+/// backend turns each of those globals into an `OpVariable` of the
+/// UniformConstant storage class decorated `Constant` -- both of which are
+/// Kernel-only spellings that Vulkan refuses.  Nothing reads the pools (the
+/// ShadeBlock is uploaded by the host and rebuilt in the arena), so the
+/// initialisers and the pointer-type hints that keep them alive are removed,
+/// after which the pools are unused and the globals fall out.
+static int strip_dead_constant_pools (llvm::Module& M)
+{
+    using namespace llvm;
+    int n = 0;
+    std::vector<CallInst*> calls;
+
+    for (auto& F : M) {
+        if (!F.isDeclaration()
+            || !StringRef(F.getName()).starts_with("llvm.spv.init.global"))
+            continue;
+        for (auto* U : F.users())
+            if (auto* CI = dyn_cast<CallInst>(U))
+                calls.push_back(CI);
+    }
+    for (auto* CI : calls) {
+        CI->eraseFromParent();
+        ++n;
+    }
+
+    // `assign.ptr.type` only records the pointee type for the backend; a call
+    // that names a global pool is what keeps the pool alive after its
+    // initialiser is gone.
+    calls.clear();
+    for (auto& F : M) {
+        if (!F.isDeclaration()
+            || !StringRef(F.getName()).starts_with("llvm.spv.assign.ptr.type"))
+            continue;
+        for (auto* U : F.users())
+            if (auto* CI = dyn_cast<CallInst>(U))
+                if (CI->arg_size() >= 1
+                    && isa<GlobalVariable>(CI->getArgOperand(0)->stripPointerCasts()))
+                    calls.push_back(CI);
+    }
+    for (auto* CI : calls) {
+        CI->eraseFromParent();
+        ++n;
+    }
+
+    // Whatever is left of the constant chain and is no longer read.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        calls.clear();
+        for (auto& F : M) {
+            if (!F.isDeclaration())
+                continue;
+            StringRef name = F.getName();
+            const bool hint = name.starts_with("llvm.spv.track.constant")
+                              || name.starts_with("llvm.spv.const.composite")
+                              || name.starts_with("llvm.spv.value.md")
+                              || name.starts_with("llvm.spv.unref.global");
+            if (!hint)
+                continue;
+            for (auto* U : F.users())
+                if (auto* CI = dyn_cast<CallInst>(U))
+                    if (CI->use_empty())
+                        calls.push_back(CI);
+        }
+        for (auto* CI : calls) {
+            CI->eraseFromParent();
+            ++n;
+            changed = true;
+        }
+    }
+    return n;
+}
+
+
+/// Vulkan has no constant address space, and the backend's way of spelling
+/// clspv's Constant class is `OpDecorate %var Constant`, which needs the Kernel
+/// capability.  The device runtime keeps one table there (the Sobol matrix), and
+/// because it is indexed by a loop that is unrolled, every load ends up with a
+/// constant index -- so the table is folded into the code and the variable
+/// disappears along with the decoration.
+static int fold_constant_global_loads (llvm::Module& M)
+{
+    using namespace llvm;
+    const DataLayout& DL = M.getDataLayout();
+    int n              = 0;
+
+    std::vector<GlobalVariable*> tables;
+    for (auto& G : M.globals()) {
+        if (!G.hasInitializer())
+            continue;
+        // Address space 0 is Private and 11 is the arena; anything else is a
+        // class Vulkan does not have.
+        if (G.getAddressSpace() != 0 && G.getAddressSpace() != 11)
+            tables.push_back(&G);
+    }
+    if (tables.empty())
+        return 0;
+
+    for (auto* G : tables) {
+        std::vector<GEPOperator*> geps;
+        for (auto* U : G->users())
+            if (auto* GO = dyn_cast<GEPOperator>(U))
+                if (GO->hasAllConstantIndices())
+                    geps.push_back(GO);
+        for (auto* GO : geps) {
+            SmallVector<Value*, 8> indices;
+            for (auto& I : GO->indices())
+                indices.push_back(I.get());
+            int64_t offset
+                = DL.getIndexedOffsetInType(GO->getSourceElementType(), indices);
+            std::vector<LoadInst*> loads;
+            for (auto* U : GO->users())
+                if (auto* LI = dyn_cast<LoadInst>(U))
+                    loads.push_back(LI);
+            for (auto* LI : loads) {
+                APInt off(DL.getIndexSizeInBits(0), (uint64_t)offset,
+                          /*isSigned=*/true);
+                Constant* C = ConstantFoldLoadFromConst(G->getInitializer(),
+                                                        LI->getType(), off, DL);
+                if (!C || isa<ConstantExpr>(C))
+                    continue;  // folded to something that is not a plain value
+                LI->replaceAllUsesWith(C);
+                LI->eraseFromParent();
+                ++n;
+            }
+        }
+    }
+    return n;
+}
+
+
+/// Vulkan's logical addressing model is what makes the whole legalisation
+/// necessary: a logical pointer may not be reinterpreted, may not be
+/// arithmetic'd except through an array, and may not be turned into an integer.
+/// The device code does all three -- it is generated by clang, which addresses
+/// memory byte-wise -- and the module is a single storage buffer whose address
+/// the host can hand to the shader.  That is exactly what the physical storage
+/// buffer addressing model is for, and it is a Vulkan feature (buffer device
+/// address): the backend reads the model from this metadata.
+static void use_physical_addressing (llvm::Module& M)
+{
+    using namespace llvm;
+    LLVMContext& C = M.getContext();
+    // AddressingModel PhysicalStorageBuffer64 = 5348.  The memory model stays
+    // GLSL450 (1): the Vulkan memory model would drag in
+    // SPV_KHR_vulkan_memory_model and the device feature behind it, and the
+    // runtime's atomics do not need it.  The backend only takes the addressing
+    // model from this metadata (SPIRVModuleAnalysis.cpp), so a nonzero
+    // addressing model is what turns OpConvertPtrToU into a legal instruction.
+    Constant* fields[2] = { ConstantInt::get(Type::getInt32Ty(C), 5348),
+                            ConstantInt::get(Type::getInt32Ty(C), 1) };
+    MDNode* md = MDNode::get(C, { ConstantAsMetadata::get(fields[0]),
+                                  ConstantAsMetadata::get(fields[1]) });
+    NamedMDNode* nmm = M.getOrInsertNamedMetadata("spirv.MemoryModel");
+    nmm->clearOperands();
+    nmm->addOperand(md);
+}
+
+
+/// The backend structurizer has to turn every cycle into a loop with a single
+/// header and an OpLoopMerge, and it can only do that for the shapes it knows.
+/// The device IR keeps producing ones it does not -- a loop's merge block that
+/// is also the head of the next loop, a region with two ways in, and so on --
+/// and each shows up in the validator as an unlabelled back edge.
+///
+/// Rather than chase those shapes one at a time, every function is rewritten
+/// into the one form the structurizer cannot get wrong:
+///
+///     entry:    ... ; state = 1 ; br dispatch
+///     dispatch: switch state, default exit [1: b1, 2: b2, ...]
+///     b1:       ... ; state = <successor> ; br dispatch
+///     exit:     ret <saved value>
+///
+/// which is a single loop whose body is a switch, with no other cycle in the
+/// function (every block is entered from `dispatch` alone).  The price is a
+/// state variable in the frame and a switch per function instead of direct
+/// branches; that is cheaper than it sounds for shader IR that is already
+/// memory-based, and it is the cost of not having clspv (which translates
+/// structured IR from clang and never sees a graph like this).
+/// True when some cycle in @p F has more than one entry, i.e. no block of it
+/// dominates the whole cycle and no loop header can be chosen for it.  That is
+/// the shape the structurizer cannot describe, and the only one that needs the
+/// dispatcher: reducible control flow comes out of it unchanged, and rewriting
+/// a function that does not need it costs a RegToMem pass and roughly four
+/// times the instruction count (1.06M words instead of 229K for cornell, which
+/// the Intel driver will not compile).
+static bool has_irreducible_cycles (llvm::Function& F)
+{
+    using namespace llvm;
+    for (auto it = scc_begin(&F), e = scc_end(&F); it != e; ++it) {
+        const std::vector<BasicBlock*>& scc = *it;
+        if (scc.size() < 2)
+            continue;
+        std::set<BasicBlock*> member(scc.begin(), scc.end());
+        int entries = 0;
+        for (BasicBlock* BB : scc) {
+            for (BasicBlock* P : predecessors(BB)) {
+                if (!member.count(P)) {
+                    ++entries;
+                    break;
+                }
+            }
+        }
+        if (entries > 1)
+            return true;
+    }
+    return false;
+}
+
+
+/// True when a loop leaves into the header of another loop.  The structurizer
+/// then tends to give the two constructs one exit block -- the block is the
+/// merge point of the first and the header of the second -- and the edge that
+/// closes the second loop reads as a back edge into a block that carries no
+/// OpLoopMerge ("Back-edges ... can only be formed between a block and a loop
+/// header").  That is the cornell case (`intersect_scene`), and it is worth
+/// detecting here rather than chasing it in the backend: flattening a function
+/// costs ~4x its instruction count, so only the ones that need it are rewritten.
+static bool has_loop_exiting_into_loop_header (llvm::Function& F)
+{
+    using namespace llvm;
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    for (Loop* L : LI.getLoopsInPreorder()) {
+        for (BasicBlock* BB : L->blocks()) {
+            for (BasicBlock* S : successors(BB)) {
+                if (!L->contains(S) && LI.isLoopHeader(S))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+
+/// True when some loop is entered other than through its header -- a block of
+/// the loop has a predecessor from outside it.  Such a loop is what the
+/// structurizer's region machinery turns into a cycle with two entries, which
+/// cannot be described as an OpLoopMerge however the merge is chosen, and the
+/// validator then reports the closing edge as a back edge to a non-header
+/// (`intersect_scene` in cornell is the case).  LoopInfo only reports natural
+/// loops, so this is checked by hand.
+static bool has_loop_with_side_entry (llvm::Function& F)
+{
+    using namespace llvm;
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    for (Loop* L : LI.getLoopsInPreorder()) {
+        for (BasicBlock* BB : L->blocks()) {
+            if (BB == L->getHeader())
+                continue;
+            for (BasicBlock* P : predecessors(BB))
+                if (!L->contains(P))
+                    return true;
+        }
+    }
+    return false;
+}
+
+
+/// True when @p BB already carries a merge instruction of either kind.
+static bool has_spv_merge (llvm::BasicBlock& BB)
+{
+    using namespace llvm;
+    for (Instruction& I : BB) {
+        auto* II = dyn_cast<IntrinsicInst>(&I);
+        if (!II)
+            continue;
+        if (II->getIntrinsicID() == Intrinsic::spv_loop_merge
+            || II->getIntrinsicID() == Intrinsic::spv_selection_merge)
+            return true;
+    }
+    return false;
+}
+
+
+/// OSL lowers a shader body into a state machine: a header that tests the state
+/// variable, a switch over it, and a latch every arm parks the next state in and
+/// jumps to.  That is exactly the shape SPIR-V asks for, but only once it is
+/// *described*: the structurizer works from the CFG alone, and for a switch of
+/// several hundred arms it builds exit nodes that afterwards carry back edges,
+/// which the validator then refuses.  Describing the two constructs here is
+/// exact -- the header is the loop, the switch is the selection -- and leaves
+/// the structurizer nothing to infer.
+static int mark_dispatch_merges (llvm::Module& M)
+{
+    using namespace llvm;
+    int marked = 0;
+
+    for (Function& F : M) {
+        if (F.isDeclaration() || F.empty())
+            continue;
+
+        if (getenv("OSL_VULKAN_MARK_TRACE")) {
+            unsigned NB = 0, NCond = 0, NSw = 0;
+            for (BasicBlock& BB : F) {
+                ++NB;
+                NCond += isa<CondBrInst>(BB.getTerminator());
+                NSw += isa<SwitchInst>(BB.getTerminator());
+            }
+            if (NCond || NSw)
+                fprintf(stderr, "[mark] %s blocks=%u cond=%u switch=%u\n",
+                        F.getName().str().c_str(), NB, NCond, NSw);
+        }
+
+        std::vector<BasicBlock*> Loops, Switches;
+        for (BasicBlock& H : F) {
+            if (has_spv_merge(H))
+                continue;
+            auto* Cond = dyn_cast<CondBrInst>(H.getTerminator());
+            if (!Cond)
+                continue;
+            for (int Side = 0; Side < 2; ++Side) {
+                BasicBlock* Arm = Cond->getSuccessor(Side);
+                BasicBlock* Other = Cond->getSuccessor(1 - Side);
+                auto* Sw = dyn_cast<SwitchInst>(Arm->getTerminator());
+                if (!Sw || has_spv_merge(*Arm))
+                    continue;
+                BasicBlock* Latch = Sw->getDefaultDest();
+                if (Latch == &H || Latch == Other)
+                    continue;
+                auto* Back = dyn_cast<UncondBrInst>(Latch->getTerminator());
+                if (!Back || Back->getSuccessor(0) != &H)
+                    continue;
+                Loops.push_back(&H);
+                Switches.push_back(Arm);
+                break;
+            }
+        }
+
+        for (size_t i = 0; i < Loops.size(); ++i) {
+            BasicBlock* H = Loops[i];
+            BasicBlock* Sw = Switches[i];
+            BasicBlock* Latch = cast<SwitchInst>(Sw->getTerminator())
+                                    ->getDefaultDest();
+            auto* Cond = cast<CondBrInst>(H->getTerminator());
+            BasicBlock* Exit = Cond->getSuccessor(0) == Sw
+                                   ? Cond->getSuccessor(1)
+                                   : Cond->getSuccessor(0);
+
+            IRBuilder<> B(Sw->getTerminator());
+            B.CreateIntrinsic(Intrinsic::spv_selection_merge,
+                              {BlockAddress::get(&F, Latch), B.getInt32(0)});
+
+            IRBuilder<> LB(H->getTerminator());
+            SmallVector<Value*, 3> Args
+                = {BlockAddress::get(&F, Exit),
+                   BlockAddress::get(&F, Latch),
+                   LB.getInt32(0)};
+            LB.CreateIntrinsic(Intrinsic::spv_loop_merge, {Args});
+            ++marked;
+        }
+    }
+    return marked;
+}
+
+
+static int flatten_to_dispatcher (llvm::Module& M)
+{
+    using namespace llvm;
+    int flattened = 0;
+
+    for (Function& F : M) {
+        if (F.isDeclaration() || F.size() < 2)
+            continue;
+
+        // Every block will be entered from `dispatch`, so nothing may stay in
+        // SSA: no block dominates another any more.  Only the values that a
+        // *different* block reads have to go through the frame, though -- the
+        // rest are block-local and stay as they are, which is what keeps a
+        // flattened function from quadrupling in size (RegToMem demotes every
+        // single value, and the module no longer compiles at 1.06M words).
+        {
+            std::vector<Instruction*> Cross;
+            for (BasicBlock& BB : F) {
+                for (Instruction& I : BB) {
+                    if (isa<PHINode>(I)) {
+                        Cross.push_back(&I);
+                        continue;
+                    }
+                    if (I.getType()->isVoidTy() || isa<AllocaInst>(I)
+                        || I.isTerminator() || isa<LandingPadInst>(I))
+                        continue;
+                    for (User* U : I.users()) {
+                        auto* UI = dyn_cast<Instruction>(U);
+                        if (UI && UI->getParent() != &BB) {
+                            Cross.push_back(&I);
+                            break;
+                        }
+                    }
+                }
+            }
+            for (Instruction* I : Cross) {
+                if (auto* PN = dyn_cast<PHINode>(I))
+                    llvm::DemotePHIToStack(PN);
+                else
+                    llvm::DemoteRegToStack(*I);
+            }
+        }
+
+        bool ok = true;
+        for (BasicBlock& BB : F) {
+            // Only the shapes below are understood; anything else (invoke,
+            // callbr, indirectbr) means the function is left alone.
+            Instruction* T = BB.getTerminator();
+            if (isa<UnreachableInst>(T) || isa<SwitchInst>(T))
+                continue;
+            if (!isa<CallBase>(T) && T->getNumSuccessors() <= 2)
+                continue;
+            ok = false;
+        }
+        if (!ok) {
+            if (getenv("OSL_VULKAN_LLVM_FLATTEN_TRACE"))
+                fprintf(stderr, "[flatten] skip %s (unsupported terminator)\n",
+                        F.getName().str().c_str());
+            continue;
+        }
+
+        // Only functions whose cycles actually need it: everything else keeps
+        // its own control flow.
+        const bool force = getenv("OSL_VULKAN_LLVM_FLATTEN_ALL")
+            && atoi(getenv("OSL_VULKAN_LLVM_FLATTEN_ALL")) != 0;
+        // The loops that need flattening are the ones the SPIR-V structurizer
+        // creates later, so they cannot be recognised from this IR.  A name
+        // list is the escape hatch: flatten exactly the functions that turn out
+        // to need it, and leave every other function's control flow intact --
+        // which is what keeps the module small and legible for the driver.
+        bool nameHit = false;
+        if (const char* match = getenv("OSL_VULKAN_LLVM_FLATTEN_MATCH")) {
+            const std::string list(match), name = F.getName().str();
+            for (size_t pos = 0; pos <= list.size();) {
+                size_t comma = list.find(',', pos);
+                std::string pat = list.substr(pos, comma == std::string::npos
+                                                       ? std::string::npos
+                                                       : comma - pos);
+                if (!pat.empty() && name.find(pat) != std::string::npos) {
+                    nameHit = true;
+                    break;
+                }
+                if (comma == std::string::npos)
+                    break;
+                pos = comma + 1;
+            }
+        }
+        if (!force && !nameHit && !has_irreducible_cycles(F)
+            && !has_loop_exiting_into_loop_header(F)
+            && !has_loop_with_side_entry(F)) {
+            if (getenv("OSL_VULKAN_LLVM_FLATTEN_TRACE"))
+                fprintf(stderr, "[flatten] keep %s (reducible)\n",
+                        F.getName().str().c_str());
+            continue;
+        }
+
+        LLVMContext& C = F.getContext();
+        Type* I32 = Type::getInt32Ty(C);
+        Type* RetTy = F.getReturnType();
+        BasicBlock& Entry = F.front();
+        // Function storage for the state: it lives in the entry block, which is
+        // where SPIR-V requires every Function variable to be declared.
+        Value* State;
+        Value* RetSlot = nullptr;
+        {
+            IRBuilder<> B(&*Entry.getFirstInsertionPt());
+            State = B.CreateAlloca(I32, nullptr, "dispatch.state");
+            if (!RetTy->isVoidTy())
+                RetSlot = B.CreateAlloca(RetTy, nullptr, "dispatch.ret");
+        }
+
+        // Snapshot the blocks that exist now: the dispatch machinery below adds
+        // blocks to the same function and those must not be rewritten.
+        std::vector<BasicBlock*> Orig;
+        Orig.reserve(F.size());
+        for (BasicBlock& BB : F)
+            Orig.push_back(&BB);
+
+        // Number the blocks: 0 means "leave the loop through exit".
+        DenseMap<BasicBlock*, unsigned> id;
+        for (BasicBlock* BB : Orig) {
+            if (BB == &Entry)
+                continue;
+            id[BB] = (unsigned)id.size() + 1;
+        }
+
+        // The dispatcher has the one shape SPIR-V can describe:
+        //
+        //   header: if (state != 0) switch else exit     <- loop header
+        //   switch: switch (state) [id -> block] ... default merge
+        //   merge : br header                           <- selection merge
+        //
+        // and every rewritten block stores the state it wants next and branches
+        // to |merge|.  Nothing else converges, so nothing needs reshaping: a
+        // case may only leave through the switch's merge and that is the only
+        // edge there is.  A chain of if/else would instead leave the switch
+        // with one exit per case, which is what the backend turned into an
+        // OpSwitch whose merge no header dominates.
+        BasicBlock* Header = BasicBlock::Create(C, "dispatch.header", &F);
+        BasicBlock* Sw = BasicBlock::Create(C, "dispatch.switch", &F);
+        BasicBlock* Merge = BasicBlock::Create(C, "dispatch.merge", &F);
+        BasicBlock* Exit = BasicBlock::Create(C, "dispatch.exit", &F);
+        {
+            IRBuilder<> B(Exit);
+            if (RetSlot)
+                B.CreateRet(B.CreateLoad(RetTy, RetSlot));
+            else
+                B.CreateRetVoid();
+        }
+
+        for (BasicBlock* BBp : Orig) {
+            BasicBlock& BB = *BBp;
+            Instruction* T = BB.getTerminator();
+            IRBuilder<> B(T);
+            if (isa<UnreachableInst>(T)) {
+                B.CreateStore(B.getInt32(0), State);
+                B.CreateBr(Merge);
+                T->eraseFromParent();
+            } else if (T->getNumSuccessors() == 0) {
+                // ret: leave the loop with the value parked in the frame slot.
+                if (RetSlot && T->getNumOperands() >= 1
+                    && T->getOperand(0)->getType() == RetTy)
+                    B.CreateStore(T->getOperand(0), RetSlot);
+                B.CreateStore(B.getInt32(0), State);
+                B.CreateBr(Merge);
+                T->eraseFromParent();
+            } else if (auto* SI = dyn_cast<SwitchInst>(T)) {
+                // A switch is turned into a chain of selects that compute the
+                // next state, so no control flow but the dispatch survives.
+                Value* Next = B.getInt32(id[SI->getDefaultDest()]);
+                for (auto& CS : SI->cases())
+                    Next = B.CreateSelect(
+                        B.CreateICmpEQ(CS.getCaseValue(), SI->getCondition()),
+                        B.getInt32(id[CS.getCaseSuccessor()]), Next);
+                B.CreateStore(Next, State);
+                B.CreateBr(Merge);
+                T->eraseFromParent();
+            } else if (T->getNumSuccessors() == 1) {
+                B.CreateStore(B.getInt32(id[T->getSuccessor(0)]), State);
+                B.CreateBr(Merge);
+                T->eraseFromParent();
+            } else {
+                B.CreateStore(B.CreateSelect(T->getOperand(0),
+                                             B.getInt32(id[T->getSuccessor(0)]),
+                                             B.getInt32(id[T->getSuccessor(1)])),
+                              State);
+                B.CreateBr(Merge);
+                T->eraseFromParent();
+            }
+        }
+
+        std::vector<std::pair<unsigned, BasicBlock*>> Cases;
+        Cases.reserve(id.size());
+        for (auto& kv : id)
+            Cases.push_back({ kv.second, kv.first });
+        std::sort(Cases.begin(), Cases.end());
+
+        {
+            IRBuilder<> B(Header);
+            B.CreateCondBr(B.CreateICmpNE(B.CreateLoad(I32, State),
+                                          B.getInt32(0)),
+                           Sw, Exit);
+        }
+        {
+            IRBuilder<> B(Sw);
+            auto* SI = B.CreateSwitch(B.CreateLoad(I32, State), Merge,
+                                      (unsigned)Cases.size());
+            for (auto& kv : Cases)
+                SI->addCase(B.getInt32(kv.first), kv.second);
+        }
+        IRBuilder<>(Merge).CreateBr(Header);
+
+        ++flattened;
+        if (getenv("OSL_VULKAN_LLVM_FLATTEN_TRACE"))
+            fprintf(stderr, "[flatten] %s -> %u block(s)\n",
+                    F.getName().str().c_str(), (unsigned)id.size());
+    }
+    return flattened;
+}
+
+
+/// Everything the LLVM SPIR-V backend needs but cannot do for itself, applied
+/// to a module that is already at its final shape.  @p device_abi adds the
+/// parts that only make sense once the entry points exist -- the combined
+/// device module -- and are skipped for a single group, whose IR is printed and
+/// re-parsed before any kernel is built.
+static void apply_llvm_vulkan_shape (llvm::Module& M, const char* when,
+                                    bool device_abi)
+{
+    // Debug info would have to be translated into the NonSemantic.Shader.Debug-
+    // Info extension.  That is not needed on the device, and the emitted
+    // OpExtInst sequences are where the module stops being decodable by
+    // spirv-val/spirv-dis, so they are dropped before anything else runs.
+    llvm::StripDebugInfo(M);
+
+    int inb = strip_inbounds(M);
+    int gep = normalize_byte_geps(M);
+    int ini = fold_clang_aggregate_initials(M);
+    int libm = rewrite_libm_calls(M);
+    run_simplify_cfg(M);
+
+    int kernels = 0, gids = 0, unused = 0, spvgep = 0, internal = 0, folded = 0,
+        pools = 0, memsets = 0, memcpys = 0, ptrcasts = 0, scalargeps = 0,
+        foldgeps = 0, dyncpys = 0, flat = 0, chains = 0, marked = 0,
+        agggeps = 0, aggeskip = 0;
+    if (device_abi) {
+        memsets  = lower_constant_memsets(M);
+        memcpys  = lower_constant_memcpys(M);
+        dyncpys  = lower_dynamic_memcpys(M);
+        ptrcasts = rewrite_pointer_int_casts(M);
+        foldgeps = fold_chained_byte_geps(M);
+        // Widening a scalar index into a one-element array was how the access
+        // chain became legal while the backend refused to decorate a scalar
+        // pointee.  The backend decorates the pointer type now, and the Intel
+        // driver aborts on an `OpPtrAccessChain` whose pointee is an array, so
+        // the widening is off unless explicitly asked for.
+        if (getenv("OSL_VULKAN_LLVM_WIDEN_GEPS")
+            && atoi(getenv("OSL_VULKAN_LLVM_WIDEN_GEPS")) != 0)
+            scalargeps = widen_scalar_gep_elements(M);
+        spvgep   = clear_spv_gep_inbounds(M);
+        folded   = fold_constant_global_loads(M);
+        pools    = strip_dead_constant_pools(M);
+        kernels  = globalize_arena_kernels(M);
+        gids     = rewrite_global_id(M);
+        unused   = drop_unused_globals(M);
+        declare_variable_pointers(M);
+        internal = internalize_functions(M);
+        use_physical_addressing(M);
+        chains   = flatten_chained_access_chains(M);
+        // The chains above, and clang's `arr[i]` canonical form, both leave
+        // GEPs over aggregate types; the Intel driver aborts on an access chain
+        // over one, so they are folded into byte GEPs last.
+        agggeps  = scalarize_aggregate_geps(M, aggeskip);
+        if (getenv("OSL_VULKAN_LLVM_FLATTEN_CFG")
+            && atoi(getenv("OSL_VULKAN_LLVM_FLATTEN_CFG")) != 0)
+            flat = flatten_to_dispatcher(M);
+        marked   = getenv("OSL_VULKAN_MARK_MERGES") ? mark_dispatch_merges(M)
+                                                     : 0;
+    }
+    if (getenv("OSL_VULKAN_LLVM_SPIRV_TRACE"))
+        fprintf(stderr,
+                "[legalize-llvm:%s] inbounds=%d byte-geps=%d aggregate-inits=%d "
+                "libm=%d spv-gep=%d folded-loads=%d pools=%d "
+                "kernels-globalized=%d global-id=%d unused-globals=%d "
+                "internalized=%d memsets=%d memcpys=%d dyn-memcpys=%d "
+                "ptrcasts=%d scalar-geps=%d "
+                "folded-geps=%d chains=%d agg-geps=%d agg-skipped=%d "
+                "flattened=%d marked=%d\n",
+                when, inb, gep, ini, libm, spvgep, folded, pools, kernels, gids,
+                unused, internal, memsets, memcpys, dyncpys, ptrcasts,
+                scalargeps, foldgeps, chains, agggeps, aggeskip, flat, marked);
+}
+
 
 bool vulkan_legalize_module (llvm::Module& M, std::string& out_log)
 {
@@ -1339,19 +3309,57 @@ bool vulkan_legalize_module (llvm::Module& M, std::string& out_log)
     // With clspv as the emitter this stage is pointless: clspv performs its own
     // Vulkan shaping.  LLVM's SPIR-V backend does not, so the module is put into
     // the shape it will accept (see the comment block above strip_inbounds).
-    if (llvm_spirv_shape_enabled()) {
-        int inb = strip_inbounds(M);
-        int gep = normalize_byte_geps(M);
-        int ini = fold_clang_aggregate_initials(M);
-        run_simplify_cfg(M);
-        if (getenv("OSL_VULKAN_LLVM_SPIRV_TRACE"))
-            fprintf(stderr,
-                    "[legalize-llvm] inbounds dropped=%d byte-geps=%d "
-                    "aggregate-inits=%d\n",
-                    inb, gep, ini);
-    }
+    if (llvm_spirv_shape_enabled())
+        apply_llvm_vulkan_shape(M, "group", /*device_abi=*/false);
 
     out_log = log;
+    return true;
+}
+
+
+/// The same stage, for the module that is actually handed to the backend.
+///
+/// A group's IR is legalised on its own, then the device runtime is linked in
+/// again when the groups are combined -- and the runtime arrives with clspv's
+/// address space 1 and its argument-taking entry points intact.  That module,
+/// not the per-group one, is what has to be shaped.
+bool vulkan_legalize_final_device_module (llvm::Module& M, std::string& out_log)
+{
+    if (!llvm_spirv_shape_enabled())
+        return true;
+
+    // The device module can be retyped like a group, which is what removes
+    // every Function-class pointer (each `alloca` becomes an arena
+    // allocation).  That is the shape SPIR-V's function-call rule wants: a
+    // Function-class pointer may only be passed to a call as a memory object
+    // declaration, and clang's byte-pointer ABI bitcasts it first.  It is
+    // opt-in because the retyper was written for a group's IR and still meets
+    // instructions only the runtime brings.
+    if (getenv("OSL_VULKAN_LLVM_RETYPE_DEVICE")) {
+        ensure_arena_global(M);
+        // The arena is reached through its device address from here on (see
+        // `physical_arena_base`); the descriptor variable itself goes away.
+        // The kernels have to lose their arena parameter *first*: that pass
+        // looks for an argument typed in the storage-buffer class, which no
+        // longer exists once the pointers have been retyped.
+        if (device_pointer_as() == 14) {
+            globalize_arena_kernels(M);
+            physical_arena_base(M);
+        }
+        Retyper R(M);
+        std::string log;
+        if (!R.run(log)) {
+            out_log = log;
+            return false;
+        }
+        widen_i1_memory(M);
+        if (device_pointer_as() == 14)
+            physical_null_constants(M);
+    }
+
+    apply_llvm_vulkan_shape(M, "device", /*device_abi=*/true);
+
+    out_log.clear();
     return true;
 }
 

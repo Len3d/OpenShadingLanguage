@@ -2819,7 +2819,29 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
         // every pending bit, so the first wave's intersection pass needs the
         // path slot only.
         bool nee_pending = false;
+        // Bring-up aid: submit and wait after every kernel so a driver fault
+        // names the kernel that caused it instead of the whole wave.
+        const bool split_waves = getenv("OSL_VK_SPLIT_WAVES") != nullptr;
+        int wave_s = s, wave_b = 0;
+        auto flush = [&](const char* what) {
+            std::string fer;
+            if (!m_vk->end_batch(fer)) {
+                errhandler().errorfmt(
+                    "[vulkan] sample {} bounce {}: kernel {} failed: {}", wave_s,
+                    wave_b, what, fer);
+                return false;
+            }
+            if (!m_vk->begin_batch(fer)) {
+                errhandler().errorfmt(
+                    "[vulkan] sample {} bounce {}: kernel {}: batch restart "
+                    "failed: {}",
+                    wave_s, wave_b, what, fer);
+                return false;
+            }
+            return true;
+        };
         for (int b = 0; b <= bounces; ++b) {
+            wave_b = b;
             const unsigned nray = nee_pending ? groups_ray : groups_path;
             const int nm        = (int)nmat;
             const size_t argstep = 3 * sizeof(unsigned);
@@ -2843,6 +2865,8 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                     err);
                 return false;
             }
+            if (split_waves && !flush("intersect"))
+                return false;
             // Material compaction, one invocation per pixel
             // (osl_vk_wave_compact): the atomic cursor per material is what the
             // host's bin loop used to increment.
@@ -2853,6 +2877,8 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                     err);
                 return false;
             }
+            if (split_waves && !flush("compact"))
+                return false;
             // Close the buckets, one invocation per material
             // (osl_vk_wave_bucket_tail): sentinel tails, the group counts
             // vkCmdDispatchIndirect reads, and the cursor reset for the next
@@ -2864,6 +2890,8 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                     b, err);
                 return false;
             }
+            if (split_waves && !flush("bucket_tail"))
+                return false;
             for (int m = 0; m < nm; ++m) {
                 if (!m_vk->record_dispatch_indirect(
                         m_vk_shade[m], wf_dispatch_args + (size_t)m * argstep,
@@ -2872,6 +2900,12 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                         "[vulkan] sample {} bounce {}: shade {} failed: {}", s,
                         b, m, err);
                     return false;
+                }
+                if (split_waves) {
+                    char label[32];
+                    snprintf(label, sizeof(label), "shade_%d", m);
+                    if (!flush(label))
+                        return false;
                 }
             }
             if (!m_vk->end_batch(err)) {
@@ -2916,6 +2950,27 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                                 "dir=%g,%g,%g\n",
                                 i, (double)ox[i], (double)oy[i], (double)oz[i],
                                 (double)dx[i], (double)dy[i], (double)dz[i]);
+                    // The NEE hand-off: the shading pass publishes these and
+                    // the next intersection wave traces them.
+                    std::vector<float> lx(npix), ly(npix), lz(npix), lt(npix);
+                    std::vector<int> np_end(npix), lid(npix), depth(npix);
+                    std::vector<float> hit_t(npix);
+                    m_vk->download(fp.wf_ldir_x, lx.data(), npix * 4, err);
+                    m_vk->download(fp.wf_ldir_y, ly.data(), npix * 4, err);
+                    m_vk->download(fp.wf_ldir_z, lz.data(), npix * 4, err);
+                    m_vk->download(fp.wf_l_tmax, lt.data(), npix * 4, err);
+                    m_vk->download(fp.wf_nee_pending, np_end.data(), npix * 4,
+                                   err);
+                    m_vk->download(fp.wf_l_lid, lid.data(), npix * 4, err);
+                    m_vk->download(fp.wf_depth, depth.data(), npix * 4, err);
+                    m_vk->download(fp.wf_hit_t, hit_t.data(), npix * 4, err);
+                    for (size_t i = 0; i < npix && i < 6; ++i)
+                        fprintf(stderr,
+                                "[vulkan] debug: nee%zu ldir=%g,%g,%g lmax=%g "
+                                "pend=%d lid=%d depth=%d hitt=%g\n",
+                                i, (double)lx[i], (double)ly[i],
+                                (double)lz[i], (double)lt[i], np_end[i],
+                                lid[i], depth[i], (double)hit_t[i]);
                 }
             }
             if (getenv("OSL_VULKAN_DBG_TEXBUF") && s == 0 && b == 0) {
@@ -3022,6 +3077,18 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
         }
         for (size_t i = 0; i < image.size(); ++i)
             image[i] += one[i];
+    }
+    if (getenv("OSL_VK_CHECK_DEVICE")) {
+        // A driver fault inside a shader can surface at the *next* submit
+        // rather than at the fence wait that followed it, so a run that looks
+        // clean can still have lost the device.  One empty dispatch at the end
+        // tells the two apart.
+        std::string cerr_msg;
+        if (m_vk->dispatch(m_vk_gen, 0, cerr_msg))
+            fprintf(stderr, "[vulkan] device check: still alive\n");
+        else
+            errhandler().errorfmt("[vulkan] device check: lost ({})",
+                                  cerr_msg);
     }
     if (waves_skipped)
         fprintf(stderr,

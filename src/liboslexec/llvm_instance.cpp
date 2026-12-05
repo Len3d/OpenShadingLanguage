@@ -2563,6 +2563,12 @@ BackendLLVM::run()
             llvm::raw_string_ostream ir_os(group().m_vulkan_ir);
             vk_module->print(ir_os, nullptr);
             ir_os.flush();
+            if (const char* dump = getenv("OSL_VULKAN_LLVM_SPIRV_DUMP_GROUP_IR")) {
+                std::error_code ec;
+                llvm::raw_fd_ostream f(dump, ec);
+                if (!ec)
+                    f << group().m_vulkan_ir;
+            }
             group().m_vulkan_entry_names.clear();
             if (!pvt::vulkan_collect_entry_names(*vk_module,
                                                  group().m_vulkan_entry_names,

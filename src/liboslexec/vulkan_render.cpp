@@ -282,6 +282,12 @@ struct Sampler {
         // zmatrix/ymatrix loop; see there for the reference.
         unsigned int si = vk_owen_scramble(index, vk_hash(seed - 4)) & 0xFFFFFFu;
         unsigned int rx = si, ry = 0, rz = 0, ymatrix = 1;
+        // Fully unrolled: the table below lives in the constant address space,
+        // which Vulkan does not have.  With the index constant the load folds
+        // to a literal, the literal folds into the arithmetic, and the table
+        // disappears from the module entirely (see the shaping stage in
+        // vulkan_legalize.cpp, which does the folding).
+#pragma clang loop unroll(full)
         for (int c = 0; c < 24; ++c) {
             unsigned int bit = (si >> c) & 1u;
             ry ^= bit * ymatrix;

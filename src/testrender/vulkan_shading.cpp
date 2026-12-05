@@ -144,10 +144,18 @@ struct VulkanShading::Impl {
         cpci.sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         cpci.stage  = stage_info(p, entry);
         cpci.layout = p.layout;
+        if (getenv("OSL_VULKAN_PIPE_TRACE")) {
+            fprintf(stderr, "[pipe] %s ...\n", entry);
+            fflush(stderr);
+        }
         if (vkCreateComputePipelines(device, cache, 1, &cpci, nullptr, &p.pipe)
             != VK_SUCCESS) {
             err = "vkCreateComputePipelines failed";
             return false;
+        }
+        if (getenv("OSL_VULKAN_PIPE_TRACE")) {
+            fprintf(stderr, "[pipe] %s ok\n", entry);
+            fflush(stderr);
         }
         return true;
     }
@@ -177,6 +185,14 @@ struct VulkanShading::Impl {
         // dispatch.
         plci.setLayoutCount = 1;
         plci.pSetLayouts    = &dslayout;
+        // The physical-addressing build addresses the whole arena through one
+        // device address, delivered as an 8-byte push constant.
+        VkPushConstantRange pcr {};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset     = 0;
+        pcr.size       = sizeof(uint64_t);
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges    = &pcr;
         if (vkCreatePipelineLayout(device, &plci, nullptr, &p.layout)
             != VK_SUCCESS) {
             err = "vkCreatePipelineLayout failed";
@@ -196,6 +212,11 @@ struct VulkanShading::Impl {
         return stage;
     }
 
+
+    // Device address of the arena buffer, handed to the shader through push
+    // constants: under physical addressing the kernel turns it into a
+    // PhysicalStorageBuffer pointer once, in its prologue.
+    uint64_t arena_addr = 0;
 
     std::mutex submit_mutex;
     std::string device_name;
@@ -264,7 +285,7 @@ bool VulkanShading::init(std::string& err)
     VkApplicationInfo app {};
     app.sType            = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "testrender";
-    app.apiVersion       = VK_API_VERSION_1_1;
+    app.apiVersion       = VK_API_VERSION_1_2;
 
     VkInstanceCreateInfo ici {};
     ici.sType            = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -332,6 +353,51 @@ bool VulkanShading::init(std::string& err)
     want.shaderInt64 = avail.shaderInt64;
     want.shaderInt16 = avail.shaderInt16;
 
+    // A device that reports Vulkan 1.2 can be asked for the same facilities
+    // through the core structures, which is what the modules built by the LLVM
+    // SPIR-V backend declare:
+    //   * Int8 -- OSL reads and writes bytes through the ShadeBlock and does
+    //     arithmetic on them, so `shaderInt8` is needed (the 8-bit *storage*
+    //     extension alone only allows load/store);
+    //   * StorageBuffer8BitAccess / 16BitAccess;
+    //   * VariablePointersStorageBuffer -- pointers into the arena are stored
+    //     inside the arena (sg.Ci, the closure pool cursor), and Vulkan only
+    //     allows that with this capability.
+    // The KHR extension structs below say the same thing for a Vulkan 1.1
+    // device; enabling both at once would duplicate the same feature.
+    const bool core12 = props.apiVersion >= VK_API_VERSION_1_2;
+    VkPhysicalDeviceVulkan11Features f11 {};
+    VkPhysicalDeviceVulkan12Features f12 {};
+    VkPhysicalDeviceFeatures2 f2 {};
+    if (core12) {
+        f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        f11.pNext = &f12;
+        f2.sType  = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext  = &f11;
+        // Asking for exactly what the device reports: the query fills these
+        // with the supported values, and enabling a feature that is advertised
+        // but not supported is not possible anyway.
+        vkGetPhysicalDeviceFeatures2(I.phys, &f2);
+        f2.features = want;
+        // The modules declare PhysicalStorageBufferAddresses (OSL's closure
+        // pool keeps offsets, so the device code converts arena pointers to
+        // integers), whose Vulkan name is buffer device address.  Without the
+        // feature the module is invalid and the pipeline fails to build, so ask
+        // for it explicitly instead of relying on what the query happened to
+        // report.
+        const bool bda = f12.bufferDeviceAddress == VK_TRUE;
+        f12.bufferDeviceAddress = VK_TRUE;
+        if (getenv("OSL_VULKAN_SHADE_TRACE"))
+            fprintf(stderr,
+                    "[vulkan] core1.2: variablePointersStorageBuffer=%d "
+                    "shaderInt8=%d storage8=%d storage16=%d "
+                    "bufferDeviceAddress=%d\n",
+                    (int)f11.variablePointersStorageBuffer, (int)f12.shaderInt8,
+                    (int)f12.storageBuffer8BitAccess,
+                    (int)f11.storageBuffer16BitAccess, (int)bda);
+    }
+
     uint32_t next = 0;
     vkEnumerateDeviceExtensionProperties(I.phys, nullptr, &next, nullptr);
     std::vector<VkExtensionProperties> exts(next);
@@ -344,6 +410,10 @@ bool VulkanShading::init(std::string& err)
         if (!strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME))
             has_16bit = true;
     }
+    // On a Vulkan 1.2 device those two are core; enabling the extensions as
+    // well would declare the same feature twice.
+    if (core12)
+        has_8bit = has_16bit = false;
 
     std::vector<const char*> enabled_exts;
     if (has_8bit)
@@ -378,8 +448,8 @@ bool VulkanShading::init(std::string& err)
     dci.sType                = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos    = &qci;
-    dci.pNext                = dev_pnext;
-    dci.pEnabledFeatures     = &want;
+    dci.pNext                = core12 ? (const void*)&f2 : (const void*)dev_pnext;
+    dci.pEnabledFeatures     = core12 ? nullptr : &want;
     dci.enabledExtensionCount   = (uint32_t)enabled_exts.size();
     dci.ppEnabledExtensionNames = enabled_exts.empty() ? nullptr
                                                        : enabled_exts.data();
@@ -451,7 +521,13 @@ bool VulkanShading::init(std::string& err)
     // the group counts), so their dispatches go through vkCmdDispatchIndirect
     // with an argument block inside this same buffer.
     bci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                    | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+                    | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+                    // The shader turns arena pointers into integers (OSL's
+                    // closure pool stores offsets), which is `OpConvertPtrToU`
+                    // under the physical-storage-buffer addressing model: the
+                    // addresses it produces are device addresses, so the buffer
+                    // they point into has to be device-addressable.
+                    | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VK_TRY(vkCreateBuffer(I.device, &bci, nullptr, &I.buffer), err);
 
@@ -508,6 +584,15 @@ bool VulkanShading::init(std::string& err)
     mai.memoryTypeIndex = mt;
     VK_TRY(vkAllocateMemory(I.device, &mai, nullptr, &I.mem), err);
     VK_TRY(vkBindBufferMemory(I.device, I.buffer, I.mem, 0), err);
+    {
+        VkBufferDeviceAddressInfo bdai {};
+        bdai.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        bdai.buffer = I.buffer;
+        I.arena_addr = vkGetBufferDeviceAddress(I.device, &bdai);
+        if (getenv("OSL_VULKAN_LLVM_SPIRV_TRACE"))
+            fprintf(stderr, "[vulkan] arena address = 0x%llx\n",
+                    (unsigned long long)I.arena_addr);
+    }
     VK_TRY(vkMapMemory(I.device, I.mem, 0, VK_WHOLE_SIZE, 0, &I.mapped), err);
 
     VkDescriptorBufferInfo dbi {};
@@ -832,6 +917,9 @@ bool VulkanShading::record_dispatch(int id, unsigned groups, std::string& err)
                       I.pipelines[id].pipe);
     vkCmdBindDescriptorSets(I.cmdbuf, VK_PIPELINE_BIND_POINT_COMPUTE,
                             I.pipelines[id].layout, 0, 1, &I.dset, 0, nullptr);
+    vkCmdPushConstants(I.cmdbuf, I.pipelines[id].layout,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint64_t),
+                       &I.arena_addr);
     vkCmdDispatch(I.cmdbuf, groups ? groups : 1, 1, 1);
     return true;
 }
@@ -860,6 +948,9 @@ bool VulkanShading::record_dispatch_indirect(int id, size_t args,
                       I.pipelines[id].pipe);
     vkCmdBindDescriptorSets(I.cmdbuf, VK_PIPELINE_BIND_POINT_COMPUTE,
                             I.pipelines[id].layout, 0, 1, &I.dset, 0, nullptr);
+    vkCmdPushConstants(I.cmdbuf, I.pipelines[id].layout,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint64_t),
+                       &I.arena_addr);
     vkCmdDispatchIndirect(I.cmdbuf, I.buffer, args);
     return true;
 }

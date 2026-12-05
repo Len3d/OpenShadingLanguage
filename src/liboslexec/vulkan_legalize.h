@@ -61,6 +61,11 @@ void vulkan_set_module_target (llvm::Module& M);
 /// rewriter does not understand), and fills @p out_log with the details.
 bool vulkan_legalize_module (llvm::Module& M, std::string& out_log);
 
+/// Shape the combined device module (all groups plus the device runtime) for
+/// LLVM's Vulkan flavor of the SPIR-V backend.  Only active when
+/// OSL_VULKAN_LLVM_SPIRV is set; a no-op otherwise.
+bool vulkan_legalize_final_device_module (llvm::Module& M, std::string& out_log);
+
 /// Same as above, keeping the set of instruction opcodes that were rewritten
 /// and the ones that were dropped, for diagnostics.
 std::string vulkan_legalize_summary ();

@@ -758,7 +758,12 @@ target_sources (${local_lib} PRIVATE vulkan_legalize.cpp vulkan_abi_check.cpp vu
 # it is compiled whenever the Vulkan backend is, so the renderer can switch
 # emitters at run time with OSL_VULKAN_LLVM_SPIRV=1.
 if (VULKAN_SHADEOPS_CLANG)
-    add_executable (vulkan_llvm_test vulkan_llvm_test.cpp vulkan_spirv_llvm.cpp)
+    # The emitter calls into the device-module shaping, and the shaping links the
+    # embedded device runtime, so this driver needs both or it cannot link.
+    add_executable (vulkan_llvm_test vulkan_llvm_test.cpp vulkan_spirv_llvm.cpp
+                    vulkan_legalize.cpp
+                    ${CMAKE_CURRENT_BINARY_DIR}/vulkan_shadeops.bc.cpp
+                    ${CMAKE_CURRENT_BINARY_DIR}/vulkan_render.bc.cpp)
     target_include_directories (vulkan_llvm_test PRIVATE
                                 "${CMAKE_CURRENT_SOURCE_DIR}"
                                 "${CMAKE_SOURCE_DIR}/src/include"
