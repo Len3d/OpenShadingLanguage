@@ -878,9 +878,17 @@ inline void lobe_frame_vk(const Vec3& Z, const Vec3& Xraw, Vec3& X, Vec3& Y)
 }
 
 /// Sampling::sample_cosine_hemisphere (sampling.h:92-100), device side.
-inline Vec3 sample_cosine_hemisphere(const Vec3& n, float rndx, float rndy,
+///
+/// `sg` is not read here: it is the signature's first pointer so that the
+/// legalize pass hands this function's rewritten `alloca`s a ShadeBlock to
+/// allocate from.  The pass picks the first pointer argument, and without an
+/// `sg` it picked the `sret` slot, whose bump cursor (at `sret + 216`) is
+/// unrelated memory -- the allocation then landed wherever that word pointed.
+inline Vec3 sample_cosine_hemisphere(VK_GLOBAL ShaderGlobals* sg,
+                                     const Vec3& n, float rndx, float rndy,
                                      float& pdf)
 {
+    (void)sg;
     to_unit_disk_vk(rndx, rndy);
     float cos_theta = __builtin_sqrtf(1.0f - rndx * rndx - rndy * rndy);
     if (cos_theta < 0.0f)
@@ -2051,10 +2059,12 @@ sheen_albedo_fit_vk (float cosNO, float a)
 /// `albedo`, mode 1 the LTC table's R (`LTC_ALBEDO`, bsdf_sheen_impl.h:344-353).
 /// `cosNO` must already be the clamped cosine against the visible normal.
 inline float
-sheen_albedo_vk (VK_GLOBAL const FrameParams* fp, int mode, float cosNO,
-                 float rough_in, float path_rough)
+sheen_albedo_vk (VK_GLOBAL ShaderGlobals* sg, VK_GLOBAL const FrameParams* fp,
+                 int mode, float cosNO, float rough_in, float path_rough)
 {
 #pragma clang fp contract(off)
+    (void)sg;  // arena anchor for the rewritten allocas; see the note at
+               // sample_cosine_hemisphere
     if (mode == 1)
         return sheen_ltc_vk (fp, cosNO,
                              sheen_zeltner_alpha_vk (rough_in, path_rough))
@@ -3551,7 +3561,7 @@ inline Vec3 layer_alpha_vk (VK_GLOBAL ShaderGlobals* sg,
                         wo, load_vec ((GlobalCVec3)(node + 24)));
                     float cosNO = dot (N, wo);
                     cosNO = cosNO < 0.0f ? 0.0f : (cosNO > 1.0f ? 1.0f : cosNO);
-                    float k = sheen_albedo_vk (fp, mode, cosNO, rough_in,
+                    float k = sheen_albedo_vk (sg, fp, mode, cosNO, rough_in,
                                                path_rough)
                               * mx;
                     if (k > 1.0f)
@@ -4539,10 +4549,12 @@ inline bool closure_entry_is_delta (const ClosureEntryVK& e)
 /// `CS` is the kernel's compile-time closure set: a family the material cannot
 /// produce is not emitted at all.
 template <unsigned CS>
-inline Vec3 closure_entry_albedo (VK_GLOBAL const FrameParams* fp,
+inline Vec3 closure_entry_albedo (VK_GLOBAL ShaderGlobals* sg,
+                                  VK_GLOBAL const FrameParams* fp,
                                   const ClosureEntryVK& e, const Vec3& wo,
                                   float path_rough)
 {
+    (void)sg;  // arena anchor; see sample_cosine_hemisphere
     if constexpr (CS & CS_DELTA) {
         if (e.id == REFLECTION_ID_VK || e.id == FRESNEL_REFLECTION_ID_VK) {
             float cosNO = dot (e.N, wo);
@@ -4608,7 +4620,7 @@ inline Vec3 closure_entry_albedo (VK_GLOBAL const FrameParams* fp,
                 mx = e.albedo_tint.y;
             if (e.albedo_tint.z > mx)
                 mx = e.albedo_tint.z;
-            float k = sheen_albedo_vk (fp, e.mode, cosNO, e.xalpha, path_rough)
+            float k = sheen_albedo_vk (sg, fp, e.mode, cosNO, e.xalpha, path_rough)
                       * mx;
             if (k > 1.0f)
                 k = 1.0f;
@@ -5377,11 +5389,13 @@ inline Vec3 component_eval (VK_GLOBAL const FrameParams* fp,
 /// contribution is the self-emission term the caller already added, and their
 /// eval is a zero `(weight, pdf)` pair.
 template <unsigned CS>
-inline void nee_eval_vk (VK_GLOBAL const FrameParams* fp, GlobalPtr base,
+inline void nee_eval_vk (VK_GLOBAL ShaderGlobals* sg,
+                         VK_GLOBAL const FrameParams* fp, GlobalPtr base,
                          unsigned pix, int ncomp, const WardVK& wardp,
                          const Vec3& wov, const Vec3& wi, const Vec3& n,
                          float path_rough, Vec3& w, float& pdf)
 {
+    (void)sg;  // arena anchor; see sample_cosine_hemisphere
     w   = mk (0.0f, 0.0f, 0.0f);
     pdf = 0.0f;
     for (int i = 0; i < ncomp; ++i) {
@@ -5408,12 +5422,14 @@ inline void nee_eval_vk (VK_GLOBAL const FrameParams* fp, GlobalPtr base,
 /// The families are gated by `CS` at compile time (`if constexpr`), so a kernel
 /// only inlines the samplers its material set can actually produce.
 template <unsigned CS>
-inline int lobe_sample_vk (VK_GLOBAL const FrameParams* fp,
+inline int lobe_sample_vk (VK_GLOBAL ShaderGlobals* sg,
+                           VK_GLOBAL const FrameParams* fp,
                            const ClosureEntryVK& e, const WardVK& wardp,
                            const Vec3& wov, const Vec3& n, float u1, float ry,
                            float rz, float path_rough, Vec3& wi, Vec3& sw,
                            float& spdf, float& lobe_rough)
 {
+    (void)sg;  // arena anchor; see sample_cosine_hemisphere
     spdf = 0.0f;
     wi   = mul (wov, -1.0f);
     // ---- delta lobes ------------------------------------------------------
@@ -5456,7 +5472,7 @@ inline int lobe_sample_vk (VK_GLOBAL const FrameParams* fp,
             // world hemisphere instead of the one around the surface -- which
             // put rays under the surface.
             float pc = 0.0f;
-            wi       = sample_cosine_hemisphere (n, u1, ry, pc);
+            wi       = sample_cosine_hemisphere (sg, n, u1, ry, pc);
             spdf     = pc;
             sw       = mk (1.0f, 1.0f, 1.0f);
             // `Diffuse::sample` reports roughness 1 (shading.cpp:316): a
@@ -5727,10 +5743,12 @@ inline Vec3 background_table_eval(VK_GLOBAL const FrameParams* p,
 /// This is the background *as a light* -- the CPU's explicit background
 /// sampling in the NEE block (simpleraytracer.cpp:1138-1155), without which a
 /// matte sphere is only lit by the much noisier bsdf-sampling path.
-inline Vec3 background_sample(VK_GLOBAL const FrameParams* p,
+inline Vec3 background_sample(VK_GLOBAL ShaderGlobals* sg,
+                              VK_GLOBAL const FrameParams* p,
                               VK_GLOBAL const unsigned char* base, float rx,
                               float ry, Vec3& dir, float& pdf)
 {
+    (void)sg;  // arena anchor; see sample_cosine_hemisphere
     dir           = mk(0.0f, 0.0f, 1.0f);
     pdf           = 0.0f;
     const int res = p->bg_res;
@@ -6671,7 +6689,7 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                     // for the normalisation, once for the MIS `b` of every
                     // sample), so it is cached in the slot.
                     ce_set_albedo(base, p, pix, i,
-                                  closure_entry_albedo<CS>(p, e, wov, r.rough));
+                                  closure_entry_albedo<CS>(sg, p, e, wov, r.rough));
                     if (!closure_entry_is_delta(e))
                         all_delta = 0;
                     if constexpr (HAS_WARD) {
@@ -6793,10 +6811,10 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                 Vec3 bg_dir;
                 float bg_pdf = 0.0f;
                 Vec3 bgv
-                    = background_sample(p, base, xsv, ysv, bg_dir, bg_pdf);
+                    = background_sample(sg, p, base, xsv, ysv, bg_dir, bg_pdf);
                 float bpdf = 0.0f;
                 Vec3 bwt3  = mk(0.0f, 0.0f, 0.0f);
-                nee_eval_vk<CS>(p, base, pix, ncomp, wardp, wov, bg_dir, n,
+                nee_eval_vk<CS>(sg, p, base, pix, ncomp, wardp, wov, bg_dir, n,
                                 r.rough, bwt3, bpdf);
                 const float mis = power_heuristic_weight_weight(bg_pdf, bpdf);
                 Vec3 contrib    = mulv(mulv(w, bwt3),
@@ -6837,7 +6855,7 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                     // weight and the pdf come from the closure itself.
                     float bpdf = 0.0f;
                     Vec3 bwt3  = mk(0.0f, 0.0f, 0.0f);
-                    nee_eval_vk<CS>(p, base, pix, ncomp, wardp, wov, lsmp.dir, n,
+                    nee_eval_vk<CS>(sg, p, base, pix, ncomp, wardp, wov, lsmp.dir, n,
                                     r.rough, bwt3, bpdf);
                     float mis = power_heuristic_eval_weight(
                         light_pick_pdf * lsmp.pdf, bpdf);
@@ -6910,7 +6928,7 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                     u1 = 0.99999994f;
                 Vec3 sw    = mk(1.0f, 1.0f, 1.0f);
                 float spdf = 0.0f;
-                if (!lobe_sample_vk<CS>(p, e, wardp, wov, n, u1, s3.y, s3.z,
+                if (!lobe_sample_vk<CS>(sg, p, e, wardp, wov, n, u1, s3.y, s3.z,
                                         r.rough, wi, sw, spdf, lobe_rough))
                     break;  // no family in this kernel can sample this lobe
                 Vec3 outw = mul(mulv(e.w, sw), 1.0f / prob);
