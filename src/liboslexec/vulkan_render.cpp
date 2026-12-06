@@ -6899,6 +6899,18 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                 float accum    = 0.0f;
                 int pick       = -1;
                 for (int i = 0; i < ncomp; ++i) {
+                    // An emitter or the background is not a lobe and has no
+                    // mass: `collect_closure_entries` skips `ce_set_albedo` for
+                    // it, so the slot it would have used still holds whatever
+                    // the previous wave left there.  Reading it here is how a
+                    // pixel that only emits -- a light seen directly, or a
+                    // bounce off one -- picked a component with a garbage
+                    // probability and either died on the `prob` test or sampled
+                    // an emission as if it were a BSDF.  CompositeBSDF's `cdf`
+                    // never contains those components either.
+                    const ClosureEntryVK e = ce_load(base, p, pix, i);
+                    if (e.id == EMISSION_ID_VK || e.id == BACKGROUND_ID_VK)
+                        continue;
                     const float m = ce_mass(base, p, pix, i);
                     if (m > 0.0f && rx < accum + m) {
                         pick = i;

@@ -735,8 +735,16 @@ VulkanShading::init(std::string& err)
             (unsigned long long)(mp.memoryHeaps[mp.memoryTypes[mt].heapIndex].size
                                  >> 20));
     }
+    // The buffer is created with SHADER_DEVICE_ADDRESS_BIT, and the spec
+    // requires the matching allocation flag: without it vkBindBufferMemory is a
+    // validation error and the device address handed out below is not
+    // guaranteed to be usable.
+    VkMemoryAllocateFlagsInfo mafi {};
+    mafi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    mafi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo mai {};
     mai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext           = &mafi;
     mai.allocationSize  = req.size;
     mai.memoryTypeIndex = mt;
     VK_TRY(vkAllocateMemory(I.device, &mai, nullptr, &I.mem), err);
@@ -751,6 +759,16 @@ VulkanShading::init(std::string& err)
                     (unsigned long long)I.arena_addr);
     }
     VK_TRY(vkMapMemory(I.device, I.mem, 0, VK_WHOLE_SIZE, 0, &I.mapped), err);
+
+    // Start from a defined image.  The allocation is host-visible coherent
+    // memory, and on a unified-memory part those pages are whatever the previous
+    // owner of the range left behind.  Every pass is supposed to write the range
+    // it later reads, but a pass that reads one byte the frame has not written
+    // yet would otherwise pick up leftovers whose value changes from run to run
+    // -- which reads exactly like a pipeline that is not reproducible.  Zeroing
+    // turns that class of bug into a fixed value instead of a random one.
+    if (I.mapped)
+        memset(I.mapped, 0, (size_t)I.buffer_bytes);
 
     VkDescriptorBufferInfo dbi {};
     dbi.buffer = I.buffer;
@@ -767,6 +785,10 @@ VulkanShading::init(std::string& err)
 
     VkCommandPoolCreateInfo cpi {};
     cpi.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    // One command buffer, reset before every batch (begin_batch), so the pool
+    // has to allow individual resets: without this flag vkResetCommandBuffer is
+    // a validation error and the buffer's state is whatever the driver left.
+    cpi.flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpi.queueFamilyIndex = I.queue_family;
     VK_TRY(vkCreateCommandPool(I.device, &cpi, nullptr, &I.cmdpool), err);
 
@@ -1176,10 +1198,20 @@ VulkanShading::record_barrier(std::string& err)
     VkMemoryBarrier mb {};
     mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+                       | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    // INDIRECT_COMMAND_READ is not decoration: the shading dispatches are
+    // vkCmdDispatchIndirect and their argument block is a storage-buffer range
+    // that a compute pass wrote moments earlier in this same command buffer.  A
+    // barrier that stops at SHADER_READ leaves that read unordered against the
+    // write, and the spec is explicit that the dispatch then may still see the
+    // previous wave's counts -- extra lanes reading bucket slots that the tail
+    // pass never filled in, i.e. pixel indices left over from the wave before.
+    // The stage mask has to name DRAW_INDIRECT for the same reason.
     vkCmdPipelineBarrier(I.cmdbuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                         nullptr, 0, nullptr);
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                             | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
     return true;
 }
 
