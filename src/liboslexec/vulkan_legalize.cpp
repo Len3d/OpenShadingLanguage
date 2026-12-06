@@ -3574,6 +3574,47 @@ bool vulkan_legalize_module (llvm::Module& M, std::string& out_log)
 /// again when the groups are combined -- and the runtime arrives with clspv's
 /// address space 1 and its argument-taking entry points intact.  That module,
 /// not the per-group one, is what has to be shaped.
+/// Give every `undef` and `poison` operand a defined value.
+///
+/// SPIR-V has no undefined value: the emitter has to pick one, and picking
+/// "whatever the register held" turns a front-end `undef` into run-to-run
+/// variance -- the phi in an unrolled loop keeps its undef on one incoming
+/// edge, and the instruction that reads it produces a different number on each
+/// launch.  That is invisible in the image only as long as nothing consumes
+/// it, and a shader that formats the value into a stack object (which the
+/// device runtime keeps in `wf_scratch`) makes it visible: the bytes land in
+/// memory and travel with that pixel's state.
+///
+/// Replacing the operand with a null constant of the same type cannot change a
+/// defined program -- by definition nothing may depend on the value -- and it
+/// does make the emitted SPIR-V a function of the source alone.
+/// OSL_VULKAN_KEEP_UNDEF=1 restores the old behaviour for bisecting.
+static void define_undef_operands (llvm::Module& M)
+{
+    if (env_flag("OSL_VULKAN_KEEP_UNDEF"))
+        return;
+    size_t replaced = 0;
+    for (llvm::Function& F : M)
+        for (llvm::BasicBlock& BB : F)
+            for (llvm::Instruction& I : BB) {
+                for (llvm::Use& U : I.operands()) {
+                    llvm::Value* V = U.get();
+                    if (!llvm::isa<llvm::UndefValue>(V)
+                        && !llvm::isa<llvm::PoisonValue>(V))
+                        continue;
+                    llvm::Type* T = V->getType();
+                    if (!T->isVoidTy() && T->isSized()) {
+                        U.set(llvm::Constant::getNullValue(T));
+                        ++replaced;
+                    }
+                }
+            }
+    if (replaced && env_flag("OSL_VULKAN_UNDEF_TRACE"))
+        llvm::errs() << "[vulkan] defined " << replaced
+                     << " undef/poison operand(s)\n";
+}
+
+
 bool vulkan_legalize_final_device_module (llvm::Module& M, std::string& out_log)
 {
     if (!llvm_spirv_shape_enabled())
@@ -3612,6 +3653,10 @@ bool vulkan_legalize_final_device_module (llvm::Module& M, std::string& out_log)
     }
 
     apply_llvm_vulkan_shape(M, "device", /*device_abi=*/true);
+    // Last, so nothing downstream can re-materialise an undef, and after the
+    // retyping above, which is what turns the front-end's aggregates into the
+    // scalars that carry the undef in the first place.
+    define_undef_operands(M);
 
     out_log.clear();
     return true;

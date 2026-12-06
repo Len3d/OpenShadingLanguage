@@ -2972,8 +2972,93 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                     wave_b, what, fer);
                 return false;
             }
+            // Determinism bisect: hash the whole part of the storage buffer the
+            // frame actually uses, once per kernel, after the fence.  Two runs
+            // that disagree on the image must disagree on one of these lines,
+            // and the first line that differs names the kernel that produced
+            // the divergence instead of leaving it to be guessed from pixels.
+            // OSL_VK_DUMP_WAVE=s,b,what additionally writes that kernel's whole
+            // buffer to wave_dump.bin for a byte-level diff.
+            if (const char* dg = getenv("OSL_VK_WAVE_DIGEST")) {
+                static FILE* df       = nullptr;
+                static bool  df_ready = false;
+                if (!df_ready) {
+                    df       = fopen(dg, "w");
+                    df_ready = true;
+                }
+                if (df) {
+                    std::vector<unsigned char> blob(cursor);
+                    if (!blob.empty()
+                        && m_vk->download(0, blob.data(), blob.size(), fer)) {
+                        // The buckets are a permutation of the live pixels: the
+                        // compact pass lands them in the order the atomic cursor
+                        // hands out slots, which is not reproducible and is
+                        // supposed to be irrelevant.  Hashing them would flag
+                        // every wave, so they are left out and what remains is
+                        // state that must not vary.
+                        struct Skip {
+                            size_t off, len;
+                        };
+                        const size_t bstride = npix + kWorkgroupSize;
+                        const Skip   skips[] = {
+                            { (size_t)fp.wf_bucket_index,
+                              (size_t)fp.num_materials * bstride * 4 },
+                            { (size_t)fp.wf_mat_count,
+                              (size_t)fp.num_materials * 4 },
+                            { (size_t)fp.wf_dispatch_args,
+                              (size_t)fp.num_materials * 12 },
+                            // The kernel scratch is keyed by dispatch id, so
+                            // its contents are a permutation of per-pixel
+                            // state: harmless as long as nothing reads it back
+                            // (see OSL_VK_ZERO_SCRATCH), but it makes this hash
+                            // flag every wave.
+                            { (size_t)fp.wf_scratch,
+                              3 * npix * (size_t)kKernelScratchStride },
+                        };
+                        unsigned long long h = 1469598103934665603ull;
+                        for (size_t i = 0; i < blob.size(); ++i) {
+                            bool skip = false;
+                            for (const Skip& s : skips)
+                                if (i >= s.off && i < s.off + s.len)
+                                    skip = true;
+                            if (skip)
+                                continue;
+                            h ^= (unsigned long long)blob[i];
+                            h *= 1099511628211ull;
+                        }
+                        fprintf(df, "s%02d b%02d %-10s %016llx\n", wave_s, wave_b,
+                                what, h);
+                        fflush(df);
+                        if (const char* want = getenv("OSL_VK_DUMP_WAVE")) {
+                            char key[64];
+                            snprintf(key, sizeof(key), "%d,%d,%s", wave_s,
+                                     wave_b, what);
+                            if (!strcmp(want, key)) {
+                                FILE* bf = fopen("wave_dump.bin", "wb");
+                                if (bf) {
+                                    fwrite(blob.data(), 1, blob.size(), bf);
+                                    fclose(bf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (getenv("OSL_VULKAN_PROBE_BVH"))
                 static_diff(what);
+            // Falsification test for the scratch hypothesis: the block is keyed
+            // by dispatch id, so within one wave material A's lanes leave state
+            // in the blocks material B's lanes will use.  Zeroing between two
+            // kernels removes exactly that hand-off.
+            if (getenv("OSL_VK_ZERO_SCRATCH_KERNEL")) {
+                std::vector<unsigned char> z(3 * npix
+                                                 * (size_t)kKernelScratchStride,
+                                             0);
+                if (!put(fp.wf_scratch, z.data(), z.size())) {
+                    errhandler().errorfmt("[vulkan] scratch reset failed");
+                    return false;
+                }
+            }
             if (!m_vk->begin_batch(fer)) {
                 errhandler().errorfmt(
                     "[vulkan] sample {} bounce {}: kernel {}: batch restart "
@@ -2985,7 +3070,7 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
         };
         for (int b = 0; b <= bounces; ++b) {
             wave_b = b;
-            if (getenv("OSL_VK_ZERO_SCRATCH") && b > 0) {
+            if (getenv("OSL_VK_ZERO_SCRATCH")) {
                 // If a miss at bounce 1 turns into a hit once the per-pixel
                 // kernel scratch is zeroed, the traversal is reading stale
                 // device memory left behind by the previous wave.
