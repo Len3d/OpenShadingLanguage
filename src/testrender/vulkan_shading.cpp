@@ -14,33 +14,46 @@
 
 #if !OSL_USE_VULKAN_HOST
 
-VulkanShading::VulkanShading() {}
-VulkanShading::~VulkanShading() {}
-bool VulkanShading::ready() const { return false; }
-const std::string& VulkanShading::device_name() const
+VulkanShading::VulkanShading()
+{
+}
+VulkanShading::~VulkanShading()
+{
+}
+bool
+VulkanShading::ready() const
+{
+    return false;
+}
+const std::string&
+VulkanShading::device_name() const
 {
     static std::string none("no Vulkan SDK");
     return none;
 }
-bool VulkanShading::init(std::string& err)
+bool
+VulkanShading::init(std::string& err)
 {
     err = "testrender was built without a Vulkan SDK";
     return false;
 }
-int VulkanShading::add_shader(const uint32_t*, size_t, const char*,
-                              std::string& err)
+int
+VulkanShading::add_shader(const uint32_t*, size_t, const char*,
+                          std::string& err)
 {
     err = "testrender was built without a Vulkan SDK";
     return -1;
 }
-bool VulkanShading::add_shaders(const uint32_t*, size_t,
-                                const std::vector<const char*>&,
-                                std::vector<int>&, int, std::string& err)
+bool
+VulkanShading::add_shaders(const uint32_t*, size_t,
+                           const std::vector<const char*>&, std::vector<int>&,
+                           int, std::string& err)
 {
     err = "testrender was built without a Vulkan SDK";
     return false;
 }
-bool VulkanShading::shade(int, void*, size_t, std::string& err)
+bool
+VulkanShading::shade(int, void*, size_t, std::string& err)
 {
     err = "testrender was built without a Vulkan SDK";
     return false;
@@ -48,26 +61,80 @@ bool VulkanShading::shade(int, void*, size_t, std::string& err)
 
 #else
 
-#include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <cstring>
-#include <mutex>
-#include <thread>
+#    include <atomic>
+#    include <chrono>
+#    include <cstdio>
+#    include <cstdlib>
+#    include <cstring>
+#    include <filesystem>
+#    include <mutex>
+#    include <string>
+#    include <thread>
+#    include <vector>
 
-#include <vulkan/vulkan.h>
+#    ifdef _WIN32
+#        include <process.h>
+#    else
+#        include <unistd.h>
+#    endif
+
+#    include <vulkan/vulkan.h>
 
 namespace {
 
-#define VK_TRY(call, err)                                                     \
-    do {                                                                      \
-        VkResult _vkr = (call);                                               \
-        if (_vkr != VK_SUCCESS) {                                             \
-            err = std::string(#call) + " returned "                           \
-                  + std::to_string((int)_vkr);                                \
-            return false;                                                     \
-        }                                                                     \
-    } while (0)
+#    define VK_TRY(call, err)                           \
+        do {                                            \
+            VkResult _vkr = (call);                     \
+            if (_vkr != VK_SUCCESS) {                   \
+                err = std::string(#call) + " returned " \
+                      + std::to_string((int)_vkr);      \
+                return false;                           \
+            }                                           \
+        } while (0)
+
+int
+current_pid()
+{
+#    ifdef _WIN32
+    return _getpid();
+#    else
+    return (int)getpid();
+#    endif
+}
+
+/// Where the driver's compiled pipelines are kept between runs.
+///
+/// Empty means "do not use a file cache".  `OSL_VULKAN_PIPELINE_CACHE`
+/// overrides the location; the strings "0", "off" and "none" turn it off,
+/// which is what a benchmark wants when it measures cold compilation.
+std::string
+pipeline_cache_path()
+{
+    const char* env = getenv("OSL_VULKAN_PIPELINE_CACHE");
+    if (env) {
+        std::string v(env);
+        if (v == "0" || v == "off" || v == "none")
+            return std::string();
+        if (!v.empty())
+            return v;
+    }
+#    if defined(_WIN32)
+    const char* base = getenv("LOCALAPPDATA");
+    if (!base || !*base)
+        base = getenv("TEMP");
+    if (!base || !*base)
+        return std::string();
+    return std::string(base) + "\\OSL\\vulkan_pipeline_cache.bin";
+#    else
+    const char* xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && *xdg)
+        return std::string(xdg) + "/osl/vulkan_pipeline_cache.bin";
+    const char* home = getenv("HOME");
+    if (!home || !*home)
+        return std::string();
+    return std::string(home) + "/.cache/osl/vulkan_pipeline_cache.bin";
+#    endif
+}
 
 }  // namespace
 
@@ -100,10 +167,10 @@ struct VulkanShading::Impl {
     VkCommandBuffer cmdbuf = VK_NULL_HANDLE;
     VkFence fence          = VK_NULL_HANDLE;
 
-    VkBuffer buffer      = VK_NULL_HANDLE;
-    VkDeviceMemory mem   = VK_NULL_HANDLE;
-    void* mapped         = nullptr;
-    size_t buffer_bytes  = 0;
+    VkBuffer buffer         = VK_NULL_HANDLE;
+    VkDeviceMemory mem      = VK_NULL_HANDLE;
+    void* mapped            = nullptr;
+    size_t buffer_bytes     = 0;
     size_t texture_capacity = 0;  // bytes available after kTextureDataOffset
     size_t texture_used     = 0;  // bytes actually occupied by the texels
 
@@ -112,7 +179,7 @@ struct VulkanShading::Impl {
     VkDescriptorSet dset           = VK_NULL_HANDLE;
 
     struct Pipeline {
-        VkShaderModule module = VK_NULL_HANDLE;
+        VkShaderModule module   = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline pipe         = VK_NULL_HANDLE;
     };
@@ -122,6 +189,11 @@ struct VulkanShading::Impl {
     /// implementation serialises the cache itself and several threads can
     /// compile into it at once.
     VkPipelineCache cache = VK_NULL_HANDLE;
+    /// File the driver's cache is read from and written back to.  Empty when
+    /// the file cache is turned off.
+    std::string cache_file;
+    /// Bytes handed to the driver at init, for the banner.
+    size_t cache_loaded = 0;
     std::mutex pipeline_mutex;  ///< guards `pipelines` growth
 
     /// One shader module, one layout, one compute pipeline, built into the
@@ -177,7 +249,7 @@ struct VulkanShading::Impl {
         }
 
         VkPipelineLayoutCreateInfo plci {};
-        plci.sType          = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         // The module declares a storage-buffer variable, so the layout must
         // carry the matching set layout.  Leaving it empty is a validation
         // error (VUID-VkComputePipelineCreateInfo-layout-07988) and, on the
@@ -188,9 +260,9 @@ struct VulkanShading::Impl {
         // The physical-addressing build addresses the whole arena through one
         // device address, delivered as an 8-byte push constant.
         VkPushConstantRange pcr {};
-        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        pcr.offset     = 0;
-        pcr.size       = sizeof(uint64_t);
+        pcr.stageFlags              = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset                  = 0;
+        pcr.size                    = sizeof(uint64_t);
         plci.pushConstantRangeCount = 1;
         plci.pPushConstantRanges    = &pcr;
         if (vkCreatePipelineLayout(device, &plci, nullptr, &p.layout)
@@ -201,8 +273,8 @@ struct VulkanShading::Impl {
         return true;
     }
 
-    VkPipelineShaderStageCreateInfo stage_info (const Pipeline& p,
-                                                const char* entry) const
+    VkPipelineShaderStageCreateInfo stage_info(const Pipeline& p,
+                                               const char* entry) const
     {
         VkPipelineShaderStageCreateInfo stage {};
         stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -224,10 +296,79 @@ struct VulkanShading::Impl {
     // True between begin_batch() and end_batch(): the command buffer is being
     // recorded, so a one-shot dispatch() (or a host memcpy that the device is
     // expected to see in order) would corrupt it.
-    bool batching = false;
+    bool batching         = false;
     unsigned long submits = 0;
 
     ~Impl() { destroy(); }
+
+    /// Read the cache file, if any, into `blob`.  A missing or unreadable file
+    /// is not an error: the first run of a scene has nothing to load, and a
+    /// truncated file is caught by the driver at vkCreatePipelineCache.
+    void load_cache(std::vector<unsigned char>& blob) const
+    {
+        blob.clear();
+        if (cache_file.empty())
+            return;
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto size = fs::file_size(cache_file, ec);
+        if (ec || size == 0)
+            return;
+        FILE* fp = fopen(cache_file.c_str(), "rb");
+        if (!fp)
+            return;
+        blob.resize((size_t)size);
+        size_t got = fread(blob.data(), 1, blob.size(), fp);
+        fclose(fp);
+        blob.resize(got);
+    }
+
+    /// Ask the driver for its pipeline cache and put it on disk.
+    ///
+    /// The cache is what makes the second run of a scene cheap: every entry is
+    /// a compiled kernel, so a hit skips the SPIR-V -> ISA work that otherwise
+    /// dominates setup.  Written to a temporary name and renamed over the real
+    /// one, because two testrender processes (the testsuite runs scenes in
+    /// parallel) would otherwise interleave their writes.
+    void save_cache()
+    {
+        if (cache == VK_NULL_HANDLE || cache_file.empty())
+            return;
+        size_t bytes = 0;
+        if (vkGetPipelineCacheData(device, cache, &bytes, nullptr) != VK_SUCCESS
+            || bytes == 0)
+            return;
+        std::vector<unsigned char> blob(bytes);
+        if (vkGetPipelineCacheData(device, cache, &bytes, blob.data())
+            != VK_SUCCESS)
+            return;
+        blob.resize(bytes);
+
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path target(cache_file);
+        if (target.has_parent_path())
+            fs::create_directories(target.parent_path(), ec);
+        fs::path tmp = target;
+        tmp += "." + std::to_string(current_pid()) + ".tmp";
+        FILE* fp = fopen(tmp.string().c_str(), "wb");
+        if (!fp)
+            return;
+        size_t put = fwrite(blob.data(), 1, blob.size(), fp);
+        fclose(fp);
+        if (put != blob.size()) {
+            fs::remove(tmp, ec);
+            return;
+        }
+        fs::remove(target, ec);  // rename() will not replace on Windows
+        fs::rename(tmp, target, ec);
+        if (ec) {
+            fs::remove(tmp, ec);
+            return;
+        }
+        fprintf(stderr, "[vulkan] pipeline cache: wrote %llu bytes to %s\n",
+                (unsigned long long)bytes, cache_file.c_str());
+    }
 
     void destroy()
     {
@@ -243,6 +384,7 @@ struct VulkanShading::Impl {
                 vkDestroyShaderModule(device, p.module, nullptr);
         }
         pipelines.clear();
+        save_cache();
         if (cache != VK_NULL_HANDLE)
             vkDestroyPipelineCache(device, cache, nullptr);
         if (dspool != VK_NULL_HANDLE)
@@ -263,22 +405,32 @@ struct VulkanShading::Impl {
 };
 
 
-VulkanShading::VulkanShading() : m_impl(new Impl) {}
+VulkanShading::VulkanShading() : m_impl(new Impl)
+{
+}
 
 
-VulkanShading::~VulkanShading() {}
+VulkanShading::~VulkanShading()
+{
+}
 
 
-bool VulkanShading::ready() const { return m_impl && m_impl->inited; }
+bool
+VulkanShading::ready() const
+{
+    return m_impl && m_impl->inited;
+}
 
 
-const std::string& VulkanShading::device_name() const
+const std::string&
+VulkanShading::device_name() const
 {
     return m_impl->device_name;
 }
 
 
-bool VulkanShading::init(std::string& err)
+bool
+VulkanShading::init(std::string& err)
 {
     Impl& I = *m_impl;
 
@@ -329,8 +481,7 @@ bool VulkanShading::init(std::string& err)
     I.device_name = props.deviceName;
 
     if (getenv("OSL_VULKAN_SHADE_TRACE"))
-        fprintf(stderr, "[vulkan] api=%u.%u\n",
-                props.apiVersion >> 22,
+        fprintf(stderr, "[vulkan] api=%u.%u\n", props.apiVersion >> 22,
                 (props.apiVersion >> 12) & 0x3ffu);
 
     float prio = 1.0f;
@@ -386,7 +537,7 @@ bool VulkanShading::init(std::string& err)
         // feature the module is invalid and the pipeline fails to build, so ask
         // for it explicitly instead of relying on what the query happened to
         // report.
-        const bool bda = f12.bufferDeviceAddress == VK_TRUE;
+        const bool bda          = f12.bufferDeviceAddress == VK_TRUE;
         f12.bufferDeviceAddress = VK_TRUE;
         if (getenv("OSL_VULKAN_SHADE_TRACE"))
             fprintf(stderr,
@@ -424,7 +575,7 @@ bool VulkanShading::init(std::string& err)
     VkPhysicalDevice8BitStorageFeatures s8 {};
     s8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
     VkPhysicalDevice16BitStorageFeatures s16 {};
-    s16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    s16.sType       = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
     void* dev_pnext = nullptr;
     if (has_16bit) {
         // Declaring VK_KHR_16bit_storage is not enough: its storage features
@@ -448,8 +599,8 @@ bool VulkanShading::init(std::string& err)
     dci.sType                = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos    = &qci;
-    dci.pNext                = core12 ? (const void*)&f2 : (const void*)dev_pnext;
-    dci.pEnabledFeatures     = core12 ? nullptr : &want;
+    dci.pNext            = core12 ? (const void*)&f2 : (const void*)dev_pnext;
+    dci.pEnabledFeatures = core12 ? nullptr : &want;
     dci.enabledExtensionCount   = (uint32_t)enabled_exts.size();
     dci.ppEnabledExtensionNames = enabled_exts.empty() ? nullptr
                                                        : enabled_exts.data();
@@ -515,19 +666,19 @@ bool VulkanShading::init(std::string& err)
         I.buffer_bytes = (size_t)atoi(mb) * 1024 * 1024;
     I.texture_capacity = I.buffer_bytes - kTextureDataOffset;
     VkBufferCreateInfo bci {};
-    bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size        = I.buffer_bytes;
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size  = I.buffer_bytes;
     // INDIRECT: the material buckets are sized on the device (pass 3a writes
     // the group counts), so their dispatches go through vkCmdDispatchIndirect
     // with an argument block inside this same buffer.
-    bci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                    | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
-                    // The shader turns arena pointers into integers (OSL's
-                    // closure pool stores offsets), which is `OpConvertPtrToU`
-                    // under the physical-storage-buffer addressing model: the
-                    // addresses it produces are device addresses, so the buffer
-                    // they point into has to be device-addressable.
-                    | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+                // The shader turns arena pointers into integers (OSL's
+                // closure pool stores offsets), which is `OpConvertPtrToU`
+                // under the physical-storage-buffer addressing model: the
+                // addresses it produces are device addresses, so the buffer
+                // they point into has to be device-addressable.
+                | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VK_TRY(vkCreateBuffer(I.device, &bci, nullptr, &I.buffer), err);
 
@@ -539,8 +690,9 @@ bool VulkanShading::init(std::string& err)
     for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
         const auto flags = mp.memoryTypes[i].propertyFlags;
         if ((req.memoryTypeBits & (1u << i))
-            && (flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                         | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            && (flags
+                & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                   | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
                    == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
                        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
             mt = i;
@@ -551,9 +703,11 @@ bool VulkanShading::init(std::string& err)
         // Say which heaps and types exist, so "does not fit" is actionable
         // instead of a bare message: the answer is usually that the only
         // mappable heap is smaller than the requested allocation.
-        fprintf(stderr, "[vulkan] memory heaps (%u) / types (%u), request %llu bytes, typeBits 0x%x\n",
-                mp.memoryHeapCount, mp.memoryTypeCount,
-                (unsigned long long)req.size, (unsigned)req.memoryTypeBits);
+        fprintf(
+            stderr,
+            "[vulkan] memory heaps (%u) / types (%u), request %llu bytes, typeBits 0x%x\n",
+            mp.memoryHeapCount, mp.memoryTypeCount,
+            (unsigned long long)req.size, (unsigned)req.memoryTypeBits);
         for (uint32_t h = 0; h < mp.memoryHeapCount; ++h)
             fprintf(stderr, "[vulkan]   heap %u: %llu MiB, flags 0x%x\n", h,
                     (unsigned long long)(mp.memoryHeaps[h].size >> 20),
@@ -562,21 +716,24 @@ bool VulkanShading::init(std::string& err)
             fprintf(stderr, "[vulkan]   type %u: heap %u, flags 0x%x%s\n", t,
                     (unsigned)mp.memoryTypes[t].heapIndex,
                     (unsigned)mp.memoryTypes[t].propertyFlags,
-                    (1u << t) & req.memoryTypeBits ? "" : "  (not for this buffer)");
+                    (1u << t) & req.memoryTypeBits ? ""
+                                                   : "  (not for this buffer)");
         err = "no host-visible coherent memory type for the storage buffer";
         return false;
     }
     {
         const auto f = mp.memoryTypes[mt].propertyFlags;
-        fprintf(stderr,
-                "[vulkan] storage buffer: %llu MiB in memory type %u (heap %u, "
-                "flags%s%s%s), heap size %llu MiB\n",
-                (unsigned long long)(req.size >> 20), mt,
-                (unsigned)mp.memoryTypes[mt].heapIndex,
-                (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? " DEVICE_LOCAL" : "",
-                (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? " HOST_VISIBLE" : "",
-                (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? " HOST_COHERENT" : "",
-                (unsigned long long)(mp.memoryHeaps[mp.memoryTypes[mt].heapIndex].size >> 20));
+        fprintf(
+            stderr,
+            "[vulkan] storage buffer: %llu MiB in memory type %u (heap %u, "
+            "flags%s%s%s), heap size %llu MiB\n",
+            (unsigned long long)(req.size >> 20), mt,
+            (unsigned)mp.memoryTypes[mt].heapIndex,
+            (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? " DEVICE_LOCAL" : "",
+            (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? " HOST_VISIBLE" : "",
+            (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? " HOST_COHERENT" : "",
+            (unsigned long long)(mp.memoryHeaps[mp.memoryTypes[mt].heapIndex].size
+                                 >> 20));
     }
     VkMemoryAllocateInfo mai {};
     mai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -586,8 +743,8 @@ bool VulkanShading::init(std::string& err)
     VK_TRY(vkBindBufferMemory(I.device, I.buffer, I.mem, 0), err);
     {
         VkBufferDeviceAddressInfo bdai {};
-        bdai.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-        bdai.buffer = I.buffer;
+        bdai.sType   = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        bdai.buffer  = I.buffer;
         I.arena_addr = vkGetBufferDeviceAddress(I.device, &bdai);
         if (getenv("OSL_VULKAN_LLVM_SPIRV_TRACE"))
             fprintf(stderr, "[vulkan] arena address = 0x%llx\n",
@@ -625,22 +782,63 @@ bool VulkanShading::init(std::string& err)
     fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     VK_TRY(vkCreateFence(I.device, &fci, nullptr, &I.fence), err);
 
-    // Shared pipeline cache.  Deliberately without
-    // VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT: that flag would
-    // make concurrent use of it our problem, and the driver can hold the lock
-    // around its own cache bookkeeping far better than we can (the compilers
-    // themselves still run in parallel).
+    // Shared pipeline cache, seeded from the file the previous run wrote.
+    // Deliberately without VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT:
+    // that flag would make concurrent use of it our problem, and the driver can
+    // hold the lock around its own cache bookkeeping far better than we can
+    // (the compilers themselves still run in parallel).
+    //
+    // This is the difference between a cold and a warm start: the driver's
+    // compiler is what makes setup cost a minute per scene, and a cache hit
+    // skips it entirely.  The cache is keyed by the SPIR-V bytes and the
+    // pipeline state, so a module that changes between runs simply misses --
+    // it never produces a stale kernel.
+    I.cache_file = pipeline_cache_path();
+    std::vector<unsigned char> cache_blob;
+    I.load_cache(cache_blob);
     VkPipelineCacheCreateInfo pcci {};
-    pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-    VK_TRY(vkCreatePipelineCache(I.device, &pcci, nullptr, &I.cache), err);
+    pcci.sType           = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    pcci.initialDataSize = cache_blob.size();
+    pcci.pInitialData    = cache_blob.empty() ? nullptr : cache_blob.data();
+    VkResult cache_res   = vkCreatePipelineCache(I.device, &pcci, nullptr,
+                                                 &I.cache);
+    if (cache_res != VK_SUCCESS && !cache_blob.empty()) {
+        // The spec allows a driver to reject data it did not write, or data
+        // from another driver/device.  Start empty rather than fail the run.
+        fprintf(stderr,
+                "[vulkan] pipeline cache: %s rejected %llu bytes (%d), "
+                "starting empty\n",
+                I.cache_file.c_str(), (unsigned long long)cache_blob.size(),
+                (int)cache_res);
+        pcci.initialDataSize = 0;
+        pcci.pInitialData    = nullptr;
+        cache_res = vkCreatePipelineCache(I.device, &pcci, nullptr, &I.cache);
+        cache_blob.clear();
+    }
+    if (cache_res != VK_SUCCESS) {
+        err = "vkCreatePipelineCache returned "
+              + std::to_string((int)cache_res);
+        return false;
+    }
+    I.cache_loaded = cache_blob.size();
+    if (I.cache_file.empty()) {
+        fprintf(stderr, "[vulkan] pipeline cache: disabled\n");
+    } else if (I.cache_loaded) {
+        fprintf(stderr, "[vulkan] pipeline cache: %s (%llu bytes loaded)\n",
+                I.cache_file.c_str(), (unsigned long long)I.cache_loaded);
+    } else {
+        fprintf(stderr, "[vulkan] pipeline cache: %s (new, written on exit)\n",
+                I.cache_file.c_str());
+    }
 
     I.inited = true;
     return true;
 }
 
 
-int VulkanShading::add_shader(const uint32_t* spirv, size_t word_count,
-                              const char* entry, std::string& err)
+int
+VulkanShading::add_shader(const uint32_t* spirv, size_t word_count,
+                          const char* entry, std::string& err)
 {
     Impl& I = *m_impl;
     if (!I.inited) {
@@ -662,10 +860,10 @@ int VulkanShading::add_shader(const uint32_t* spirv, size_t word_count,
 }
 
 
-bool VulkanShading::add_shaders(const uint32_t* spirv, size_t word_count,
-                                const std::vector<const char*>& entries,
-                                std::vector<int>& ids, int threads,
-                                std::string& err)
+bool
+VulkanShading::add_shaders(const uint32_t* spirv, size_t word_count,
+                           const std::vector<const char*>& entries,
+                           std::vector<int>& ids, int threads, std::string& err)
 {
     Impl& I = *m_impl;
     ids.assign(entries.size(), -1);
@@ -715,7 +913,7 @@ bool VulkanShading::add_shaders(const uint32_t* spirv, size_t word_count,
         pool.emplace_back([&]() {
             std::string local_err;
             for (size_t i = next.fetch_add(1); i < entries.size();
-                 i = next.fetch_add(1)) {
+                 i        = next.fetch_add(1)) {
                 auto t0 = std::chrono::steady_clock::now();
                 bool ok = I.make_pipe(I.pipelines[base + i], entries[i],
                                       local_err);
@@ -727,7 +925,7 @@ bool VulkanShading::add_shaders(const uint32_t* spirv, size_t word_count,
                 }
                 if (!ok) {
                     std::string msg = std::string(entries[i]) + ": "
-                        + local_err;
+                                      + local_err;
                     std::lock_guard<std::mutex> lock(err_mutex);
                     if (first_err.empty())
                         first_err = msg;
@@ -749,8 +947,9 @@ bool VulkanShading::add_shaders(const uint32_t* spirv, size_t word_count,
 
 
 
-bool VulkanShading::set_textures(const std::vector<Texture>& textures,
-                                 std::string& err)
+bool
+VulkanShading::set_textures(const std::vector<Texture>& textures,
+                            std::string& err)
 {
     Impl& I = *m_impl;
     std::lock_guard<std::mutex> lock(I.submit_mutex);
@@ -818,20 +1017,23 @@ bool VulkanShading::set_textures(const std::vector<Texture>& textures,
 }
 
 
-size_t VulkanShading::capacity() const
+size_t
+VulkanShading::capacity() const
 {
     return m_impl ? m_impl->buffer_bytes : 0;
 }
 
 
-size_t VulkanShading::texture_end() const
+size_t
+VulkanShading::texture_end() const
 {
     return m_impl ? kTextureDataOffset + m_impl->texture_used : 0;
 }
 
 
-bool VulkanShading::upload(size_t offset, const void* src, size_t bytes,
-                           std::string& err)
+bool
+VulkanShading::upload(size_t offset, const void* src, size_t bytes,
+                      std::string& err)
 {
     Impl& I = *m_impl;
     if (!I.inited) {
@@ -854,8 +1056,9 @@ bool VulkanShading::upload(size_t offset, const void* src, size_t bytes,
 }
 
 
-bool VulkanShading::download(size_t offset, void* dst, size_t bytes,
-                             std::string& err)
+bool
+VulkanShading::download(size_t offset, void* dst, size_t bytes,
+                        std::string& err)
 {
     Impl& I = *m_impl;
     if (!I.inited) {
@@ -876,7 +1079,8 @@ bool VulkanShading::download(size_t offset, void* dst, size_t bytes,
 }
 
 
-bool VulkanShading::begin_batch(std::string& err)
+bool
+VulkanShading::begin_batch(std::string& err)
 {
     Impl& I = *m_impl;
     std::lock_guard<std::mutex> lock(I.submit_mutex);
@@ -902,7 +1106,8 @@ bool VulkanShading::begin_batch(std::string& err)
 }
 
 
-bool VulkanShading::record_dispatch(int id, unsigned groups, std::string& err)
+bool
+VulkanShading::record_dispatch(int id, unsigned groups, std::string& err)
 {
     Impl& I = *m_impl;
     if (!I.batching) {
@@ -926,8 +1131,8 @@ bool VulkanShading::record_dispatch(int id, unsigned groups, std::string& err)
 
 
 
-bool VulkanShading::record_dispatch_indirect(int id, size_t args,
-                                             std::string& err)
+bool
+VulkanShading::record_dispatch_indirect(int id, size_t args, std::string& err)
 {
     Impl& I = *m_impl;
     if (!I.batching) {
@@ -956,7 +1161,8 @@ bool VulkanShading::record_dispatch_indirect(int id, size_t args,
 }
 
 
-bool VulkanShading::record_barrier(std::string& err)
+bool
+VulkanShading::record_barrier(std::string& err)
 {
     Impl& I = *m_impl;
     if (!I.batching) {
@@ -978,7 +1184,8 @@ bool VulkanShading::record_barrier(std::string& err)
 }
 
 
-bool VulkanShading::end_batch(std::string& err)
+bool
+VulkanShading::end_batch(std::string& err)
 {
     Impl& I = *m_impl;
     std::lock_guard<std::mutex> lock(I.submit_mutex);
@@ -1000,7 +1207,8 @@ bool VulkanShading::end_batch(std::string& err)
 }
 
 
-bool VulkanShading::dispatch(int id, unsigned groups, std::string& err)
+bool
+VulkanShading::dispatch(int id, unsigned groups, std::string& err)
 {
     Impl& I = *m_impl;
     if (!I.inited) {
@@ -1021,7 +1229,8 @@ bool VulkanShading::dispatch(int id, unsigned groups, std::string& err)
 }
 
 
-unsigned long VulkanShading::submissions() const
+unsigned long
+VulkanShading::submissions() const
 {
     return m_impl ? m_impl->submits : 0;
 }

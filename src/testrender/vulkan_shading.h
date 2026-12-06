@@ -39,6 +39,12 @@ public:
     /// (serial when the count is not positive).  `ids` comes back in entry
     /// order; the call fails as a whole if any pipeline failed, with `err`
     /// naming the entry.
+    ///
+    /// The compiled kernels go into a VkPipelineCache that is seeded from a
+    /// file and written back on teardown, so a second run of the same shaders
+    /// does not pay the compile again.  OSL_VULKAN_PIPELINE_CACHE overrides the
+    /// path (default: per-user cache directory); "0", "off" or "none" turns it
+    /// off, which is what a cold-compile measurement wants.
     bool add_shaders(const uint32_t* spirv, size_t word_count,
                      const std::vector<const char*>& entries,
                      std::vector<int>& ids, int threads, std::string& err);
