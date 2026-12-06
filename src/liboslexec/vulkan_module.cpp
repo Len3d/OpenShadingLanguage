@@ -33,8 +33,8 @@
 #include <string>
 #include <vector>
 
-#include <llvm/ADT/StringRef.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/StringRef.h>
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -42,13 +42,13 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Linker/Linker.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
-#include <llvm/IR/LegacyPassManager.h>
-#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar.h>
@@ -74,17 +74,18 @@ namespace {
 // are pure optimisation hints for a module that is about to be consumed by
 // clspv, so drop both the attachments and the `noalias.scope.decl` calls that
 // keep those nodes alive in the metadata table.
-void strip_alias_metadata (llvm::Module& M)
+void
+strip_alias_metadata(llvm::Module& M)
 {
     for (auto& F : M) {
         for (auto& BB : F) {
             for (auto it = BB.begin(), e = BB.end(); it != e;) {
-                auto cur = it++;
-                llvm::CallBase* cb = llvm::dyn_cast<llvm::CallBase>(&*cur);
-                llvm::Function* callee
-                    = cb ? cb->getCalledFunction() : nullptr;
+                auto cur               = it++;
+                llvm::CallBase* cb     = llvm::dyn_cast<llvm::CallBase>(&*cur);
+                llvm::Function* callee = cb ? cb->getCalledFunction() : nullptr;
                 if (callee
-                    && callee->getName() == "llvm.experimental.noalias.scope.decl") {
+                    && callee->getName()
+                           == "llvm.experimental.noalias.scope.decl") {
                     cur->eraseFromParent();
                     continue;
                 }
@@ -111,7 +112,8 @@ void strip_alias_metadata (llvm::Module& M)
 // select of the *index* keeps every pointer op an ordinary `OpAccessChain`
 // over a variable, which needs no capability at all.  The merged array stays a
 // local: every use of the original buffers becomes `arr[0]` / `arr[1]`.
-int merge_selected_allocas (llvm::Module& M)
+int
+merge_selected_allocas(llvm::Module& M)
 {
     int nmerged = 0;
     for (auto& F : M) {
@@ -149,26 +151,27 @@ int merge_selected_allocas (llvm::Module& M)
                 || a->getAllocatedType() != b->getAllocatedType())
                 continue;
 
-            llvm::Type* elem = a->getAllocatedType();
-            llvm::ArrayType* arrty
-                = llvm::ArrayType::get(elem, 2);
-            llvm::Instruction* at = &*F.getEntryBlock().getFirstInsertionPt();
+            llvm::Type* elem       = a->getAllocatedType();
+            llvm::ArrayType* arrty = llvm::ArrayType::get(elem, 2);
+            llvm::Instruction* at  = &*F.getEntryBlock().getFirstInsertionPt();
             llvm::IRBuilder<> eb(at);
             llvm::AllocaInst* arr = eb.CreateAlloca(arrty, nullptr, "staged");
             arr->setAlignment(a->getAlign());
             // Replace every use of the pair with the corresponding slot.
-            llvm::Value* slot0 = eb.CreateConstInBoundsGEP2_32(arrty, arr, 0, 0);
-            llvm::Value* slot1 = eb.CreateConstInBoundsGEP2_32(arrty, arr, 0, 1);
+            llvm::Value* slot0 = eb.CreateConstInBoundsGEP2_32(arrty, arr, 0,
+                                                               0);
+            llvm::Value* slot1 = eb.CreateConstInBoundsGEP2_32(arrty, arr, 0,
+                                                               1);
             a->replaceAllUsesWith(slot0);
             b->replaceAllUsesWith(slot1);
 
             // The select itself is the one use the replacements above left in a
             // different shape: re-derive it as slot0/slot1 and pick the index.
             llvm::IRBuilder<> sb(si);
-            llvm::Value* idx = sb.CreateSelect(
-                si->getCondition(), sb.getInt64(0), sb.getInt64(1));
-            llvm::Value* chosen = sb.CreateGEP(
-                arrty, arr, { sb.getInt32(0), idx });
+            llvm::Value* idx = sb.CreateSelect(si->getCondition(),
+                                               sb.getInt64(0), sb.getInt64(1));
+            llvm::Value* chosen = sb.CreateGEP(arrty, arr,
+                                               { sb.getInt32(0), idx });
             si->replaceAllUsesWith(chosen);
             si->eraseFromParent();
             // The originals only live on through lifetime intrinsics.
@@ -223,7 +226,8 @@ int merge_selected_allocas (llvm::Module& M)
                                                    g1->getOperand(nidx));
                 idxs.push_back(last);
                 llvm::Value* chosen = b.CreateGEP(g0->getSourceElementType(),
-                                                  g0->getPointerOperand(), idxs);
+                                                  g0->getPointerOperand(),
+                                                  idxs);
                 si->replaceAllUsesWith(chosen);
                 si->eraseFromParent();
                 ++nmerged;
@@ -250,11 +254,12 @@ int merge_selected_allocas (llvm::Module& M)
 // Either way the point is that clspv can emit a single OpAccessChain: an
 // OpPtrAccessChain on temporary storage is pointer arithmetic, which needs
 // CapabilityVariablePointers, and Intel's compiler aborts on that capability.
-bool fold_one (llvm::GetElementPtrInst* inner, llvm::GetElementPtrInst* g,
-               std::vector<llvm::Value*>& idxs)
+bool
+fold_one(llvm::GetElementPtrInst* inner, llvm::GetElementPtrInst* g,
+         std::vector<llvm::Value*>& idxs)
 {
     llvm::Type* pointee = inner->getResultElementType();
-    auto* outer_first = llvm::dyn_cast<llvm::ConstantInt>(g->getOperand(1));
+    auto* outer_first   = llvm::dyn_cast<llvm::ConstantInt>(g->getOperand(1));
     if (!pointee && !outer_first)
         return false;
 
@@ -270,13 +275,13 @@ bool fold_one (llvm::GetElementPtrInst* inner, llvm::GetElementPtrInst* g,
 
     // Shape B: the inner indices must start at element 0 of an array whose
     // element type is exactly the type the outer steps by.
-    auto* arrty = llvm::dyn_cast<llvm::ArrayType>(inner->getSourceElementType());
+    auto* arrty = llvm::dyn_cast<llvm::ArrayType>(
+        inner->getSourceElementType());
     if (!arrty || arrty->getElementType() != g->getSourceElementType())
         return false;
     if (g->getNumOperands() != 2 || inner->getNumOperands() < 2)
         return false;
-    auto* inner_first = llvm::dyn_cast<llvm::ConstantInt>(
-        inner->getOperand(1));
+    auto* inner_first = llvm::dyn_cast<llvm::ConstantInt>(inner->getOperand(1));
     if (!inner_first || !inner_first->isZero())
         return false;
     idxs.push_back(inner->getOperand(1));  // 0: stay on the array
@@ -298,7 +303,8 @@ bool fold_one (llvm::GetElementPtrInst* inner, llvm::GetElementPtrInst* g,
 // that OSL's group code generates (an offset into a local buffer, then a
 // constant field inside it) stay split.  Folding them here is a pure rewrite of
 // address arithmetic: same base, indices concatenated.
-int fold_gep_chains (llvm::Module& M)
+int
+fold_gep_chains(llvm::Module& M)
 {
     int nfolded = 0;
     for (auto& F : M) {
@@ -318,12 +324,12 @@ int fold_gep_chains (llvm::Module& M)
                 auto* inner = llvm::cast<llvm::GetElementPtrInst>(
                     g->getPointerOperand());
                 std::vector<llvm::Value*> idxs;
-                if (!fold_one (inner, g, idxs))
+                if (!fold_one(inner, g, idxs))
                     continue;
                 llvm::IRBuilder<> b(g);
-                llvm::Value* folded = b.CreateGEP(
-                    inner->getSourceElementType(), inner->getPointerOperand(),
-                    idxs, g->getName());
+                llvm::Value* folded = b.CreateGEP(inner->getSourceElementType(),
+                                                  inner->getPointerOperand(),
+                                                  idxs, g->getName());
                 g->replaceAllUsesWith(folded);
                 g->eraseFromParent();
                 if (inner->use_empty())
@@ -348,10 +354,11 @@ int fold_gep_chains (llvm::Module& M)
 // Restore the array-typed GEP, so clspv emits one OpAccessChain whose index is
 // dynamic.  The address arithmetic is identical because the byte stride of the
 // canonical form is exactly the allocation size of the array element.
-int restore_array_geps (llvm::Module& M)
+int
+restore_array_geps(llvm::Module& M)
 {
     const llvm::DataLayout& dl = M.getDataLayout();
-    int nfixed                  = 0;
+    int nfixed                 = 0;
     for (auto& F : M) {
         if (F.isDeclaration())
             continue;
@@ -373,20 +380,20 @@ int restore_array_geps (llvm::Module& M)
                 pointee = ai->getAllocatedType();
             else if (auto* bi = llvm::dyn_cast<llvm::GetElementPtrInst>(base))
                 pointee = bi->getResultElementType();
-            auto* arr            = llvm::dyn_cast_or_null<llvm::ArrayType>(pointee);
+            auto* arr = llvm::dyn_cast_or_null<llvm::ArrayType>(pointee);
             if (!arr || arr->getNumElements() < 2)
                 continue;
             if (dl.getTypeAllocSize(arr->getElementType())
                 != stride->getNumElements())
                 continue;
             std::vector<llvm::Value*> idxs;
-            idxs.push_back(llvm::ConstantInt::get(
-                llvm::Type::getInt32Ty(M.getContext()), 0));
+            idxs.push_back(
+                llvm::ConstantInt::get(llvm::Type::getInt32Ty(M.getContext()),
+                                       0));
             for (unsigned k = 1; k < g->getNumOperands(); ++k)
                 idxs.push_back(g->getOperand(k));
             llvm::IRBuilder<> b(g);
-            llvm::Value* fixed
-                = b.CreateGEP(pointee, base, idxs, g->getName());
+            llvm::Value* fixed = b.CreateGEP(pointee, base, idxs, g->getName());
             g->replaceAllUsesWith(fixed);
             g->eraseFromParent();
             ++nfixed;
@@ -408,7 +415,8 @@ int restore_array_geps (llvm::Module& M)
 // Dropping the attribute costs nothing here -- the IR is not being optimised
 // for a language-level guarantee, it is being handed to a compiler that reads
 // types, not attribute promises.
-int strip_noundef (llvm::Module& M)
+int
+strip_noundef(llvm::Module& M)
 {
     int n = 0;
     for (auto& F : M) {
@@ -436,7 +444,8 @@ int strip_noundef (llvm::Module& M)
 // function behind as `store i1 true, ptr poison` plus a branch on that poison,
 // keeping only the CFG shape.  Nothing else in these modules ever stores
 // through a poison pointer, so this is a reliable marker.
-static bool body_is_poisoned (const llvm::Function& F)
+static bool
+body_is_poisoned(const llvm::Function& F)
 {
     for (const auto& BB : F)
         for (const auto& I : BB)
@@ -458,7 +467,8 @@ static bool body_is_poisoned (const llvm::Function& F)
 // positive, so the fix is not to chase each attribute: the pass runs on a
 // clone, and only a clone that survives replaces the original.  Bodies it
 // collapses keep exactly the code the front end emitted.
-int instcombine_guarded (llvm::Module& M)
+int
+instcombine_guarded(llvm::Module& M)
 {
     llvm::PassBuilder pb(M.getContext(), nullptr,
                          llvm::PipelineTuningOptions());
@@ -481,6 +491,15 @@ int instcombine_guarded (llvm::Module& M)
 
     int reinstated = 0;
     for (auto* F : todo) {
+        // Drop every cached analysis first.  The clones are created into this
+        // same module and are erased again at the end of the iteration, so the
+        // next clone's Function* can land on an address an earlier one
+        // occupied; the FAM keys its results by that pointer and would hand
+        // instcombine a dominator tree belonging to a function that no longer
+        // exists.  That produced a module that differed run to run -- same
+        // input IR, different `nsw` flags and GEP forms -- which is also what
+        // kept the pipeline cache from ever hitting.
+        fam.clear();
         llvm::ValueToValueMapTy vmap;
         llvm::Function* clone = llvm::CloneFunction(F, vmap, nullptr);
         clone->setName(F->getName() + ".ic");
@@ -512,7 +531,7 @@ int instcombine_guarded (llvm::Module& M)
 // still reaches SPIR-V as `OpConvertPtrToU` -- an operation this module cannot
 // legally contain (see fold_inttoptr_geps).
 int
-erase_dead_instructions (llvm::Module& M)
+erase_dead_instructions(llvm::Module& M)
 {
     int nerased = 0;
     for (auto& F : M) {
@@ -551,7 +570,7 @@ erase_dead_instructions (llvm::Module& M)
 // and cannot declare -- the validator rejects it, and Intel's compiler aborts
 // on the module.  Undo the trip back into the `gep i8` it came from.
 int
-fold_inttoptr_geps (llvm::Module& M)
+fold_inttoptr_geps(llvm::Module& M)
 {
     int nfixed = 0;
     for (auto& F : M) {
@@ -563,7 +582,8 @@ fold_inttoptr_geps (llvm::Module& M)
                 if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(&I))
                     work.push_back(itp);
         for (auto* itp : work) {
-            auto* add = llvm::dyn_cast<llvm::BinaryOperator>(itp->getOperand(0));
+            auto* add = llvm::dyn_cast<llvm::BinaryOperator>(
+                itp->getOperand(0));
             if (!add || add->getOpcode() != llvm::Instruction::Add
                 || !add->getType()->isIntegerTy(64))
                 continue;
@@ -638,15 +658,15 @@ fold_inttoptr_geps (llvm::Module& M)
             }
             if (!ok)
                 continue;
-            llvm::PHINode* np = llvm::PHINode::Create(
-                itp->getType(), phi->getNumIncomingValues(), "",
-                phi->getIterator());
+            llvm::PHINode* np
+                = llvm::PHINode::Create(itp->getType(),
+                                        phi->getNumIncomingValues(), "",
+                                        phi->getIterator());
             for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-                llvm::IRBuilder<> b(
-                    phi->getIncomingBlock(i)->getTerminator());
-                np->addIncoming(b.CreateGEP(
-                                    llvm::Type::getInt8Ty(M.getContext()),
-                                    ptrs[i], offs[i]),
+                llvm::IRBuilder<> b(phi->getIncomingBlock(i)->getTerminator());
+                np->addIncoming(b.CreateGEP(llvm::Type::getInt8Ty(
+                                                M.getContext()),
+                                            ptrs[i], offs[i]),
                                 phi->getIncomingBlock(i));
             }
             itp->replaceAllUsesWith(np);
@@ -663,7 +683,8 @@ fold_inttoptr_geps (llvm::Module& M)
 // Recognize a null pointer in any address space, including the
 // `addrspacecast (ptr addrspace(4) null to ptr addrspace(1))` constant that the
 // front end emits for generic-space nulls.
-static bool is_null_pointer (const llvm::Value* v)
+static bool
+is_null_pointer(const llvm::Value* v)
 {
     if (llvm::isa<llvm::ConstantPointerNull>(v))
         return true;
@@ -691,7 +712,8 @@ static bool is_null_pointer (const llvm::Value* v)
 // `OpPtrNotEqual`, which require `CapabilityVariablePointers` (4442) -- the one
 // capability the Intel driver aborts on inside vkCreateComputePipelines, so the
 // whole module has to go without it.
-int fold_null_pointer_tests (llvm::Module& M, bool verbose)
+int
+fold_null_pointer_tests(llvm::Module& M, bool verbose)
 {
     std::vector<llvm::ICmpInst*> hits;
     for (auto& F : M) {
@@ -732,7 +754,8 @@ int fold_null_pointer_tests (llvm::Module& M, bool verbose)
 // it: an instcombine round turns such a wrapper -- literally `call` + `ret void`
 // -- into `store i1 true, ptr poison`, and clspv then emits an empty kernel for
 // every one of them, so the whole image comes back black.
-int align_call_conventions (llvm::Module& M)
+int
+align_call_conventions(llvm::Module& M)
 {
     int n = 0;
     for (auto& F : M)
@@ -755,8 +778,9 @@ int align_call_conventions (llvm::Module& M)
 // `osl_layer_...` functions when the init function was folded to `ret void`.  In
 // the second case the layers have to be called in order, which is what the
 // switch below does.
-bool collect_entry_names (llvm::Module& M, std::vector<std::string>& out,
-                          std::string& log)
+bool
+collect_entry_names(llvm::Module& M, std::vector<std::string>& out,
+                    std::string& log)
 {
     llvm::Function* group_entry = nullptr;
     std::vector<llvm::Function*> layers;
@@ -787,11 +811,9 @@ bool collect_entry_names (llvm::Module& M, std::vector<std::string>& out,
     if (group_entry && !is_trivial(group_entry)) {
         for (auto& bb : *group_entry) {
             for (auto& inst : bb) {
-                auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst);
-                llvm::Function* callee
-                    = cb ? cb->getCalledFunction() : nullptr;
-                if (callee
-                    && callee->getName().starts_with("osl_layer_")) {
+                auto* cb               = llvm::dyn_cast<llvm::CallBase>(&inst);
+                llvm::Function* callee = cb ? cb->getCalledFunction() : nullptr;
+                if (callee && callee->getName().starts_with("osl_layer_")) {
                     init_calls_layers = true;
                     break;
                 }
@@ -805,7 +827,8 @@ bool collect_entry_names (llvm::Module& M, std::vector<std::string>& out,
     if (!init_calls_layers) {
         for (auto* F : layers)
             out.push_back(F->getName().str());
-    }    if (out.empty()) {
+    }
+    if (out.empty()) {
         log = "module has neither a non-empty osl_init_group_* nor an "
               "osl_layer_* function";
         return false;
@@ -825,7 +848,7 @@ bool collect_entry_names (llvm::Module& M, std::vector<std::string>& out,
 /// getelementptr / bitcast / addrspacecast chain a shader constant picks up on
 /// its way to a shadeop argument.
 const llvm::GlobalVariable*
-pointed_constant (const llvm::Value* v)
+pointed_constant(const llvm::Value* v)
 {
     using namespace llvm;
     while (v) {
@@ -854,7 +877,7 @@ pointed_constant (const llvm::Value* v)
 /// equivalent; anything with a non-constant index stays unrepresentable and
 /// returns null.
 llvm::Constant*
-constant_pointer (llvm::Value* v)
+constant_pointer(llvm::Value* v)
 {
     using namespace llvm;
     if (isa<GlobalVariable>(v))
@@ -878,8 +901,8 @@ constant_pointer (llvm::Value* v)
                 return nullptr;
             idx.push_back(ci);
         }
-        return ConstantExpr::getGetElementPtr(gep->getSourceElementType(),
-                                              base, idx, gep->isInBounds());
+        return ConstantExpr::getGetElementPtr(gep->getSourceElementType(), base,
+                                              idx, gep->isInBounds());
     }
     return nullptr;
 }
@@ -888,29 +911,67 @@ constant_pointer (llvm::Value* v)
 }  // namespace
 
 
-std::string vulkan_group_ir (const ShaderGroup& group)
+std::string
+vulkan_group_ir(const ShaderGroup& group)
 {
     return group.vulkan_ir();
 }
 
 
-std::vector<std::string> vulkan_group_entry_names (const ShaderGroup& group)
+std::vector<std::string>
+vulkan_group_entry_names(const ShaderGroup& group)
 {
     return group.vulkan_entry_names();
 }
 
 
-bool vulkan_collect_entry_names (llvm::Module& M, std::vector<std::string>& out,
-                                 std::string& out_log)
+bool
+vulkan_collect_entry_names(llvm::Module& M, std::vector<std::string>& out,
+                           std::string& out_log)
 {
     return collect_entry_names(M, out, out_log);
 }
 
 
-bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
-                                 const std::vector<std::vector<std::string>>& entries,
-                                 std::string& out_ir, std::string& out_log,
-                                 const std::vector<int>& light_groups)
+// Content digest of a module's printed form.
+//
+// Printed form, not a structural hash, because that is exactly what the SPIR-V
+// emitter downstream sees: two modules with the same text produce the same
+// words.  The digest is what makes "this run's device code differs from the
+// last one" visible, which is the question a pipeline-cache miss asks -- and
+// printing it at each stage says *where* two runs first diverged.
+static std::string
+module_digest(const llvm::Module& M)
+{
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    M.print(os, nullptr);
+    os.flush();
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : text) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    char buf[17];
+    snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+    return std::string(buf);
+}
+
+
+static void
+stamp_digest(const char* what, const llvm::Module& M)
+{
+    if (!getenv("OSL_VULKAN_LEGALIZE_TRACE"))
+        return;
+    fprintf(stderr, "[vulkan] stage %s: %s\n", what, module_digest(M).c_str());
+}
+
+
+bool
+vulkan_build_render_module(const std::vector<std::string>& group_ir,
+                           const std::vector<std::vector<std::string>>& entries,
+                           std::string& out_ir, std::string& out_log,
+                           const std::vector<int>& light_groups)
 {
     if (group_ir.size() != entries.size()) {
         out_log = "group IR and entry list sizes differ";
@@ -922,9 +983,9 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
     // The frame kernel: compiled at build time by the same clang that produces
     // the device runtime, so it already carries the spirv64 triple and layout.
     {
-        llvm::StringRef content(
-            reinterpret_cast<const char*>(::vulkan_render_llvm_compiled_ops_block),
-            (size_t)::vulkan_render_llvm_compiled_ops_size);
+        llvm::StringRef content(reinterpret_cast<const char*>(
+                                    ::vulkan_render_llvm_compiled_ops_block),
+                                (size_t)::vulkan_render_llvm_compiled_ops_size);
         llvm::MemoryBufferRef buf(content, "vulkan_render.bc");
         llvm::Expected<std::unique_ptr<llvm::Module>> mod_or_err
             = llvm::parseBitcodeFile(buf, ctx);
@@ -949,7 +1010,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
 
         // The render module is compiled by this build's clang, so it carries the
         // same old-style alias scopes as the group modules below.
-        strip_alias_metadata (*render);
+        strip_alias_metadata(*render);
 
         // One module per group, parsed from the IR text the group compile kept.
         //
@@ -991,7 +1052,8 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                 for (auto& F : *g) {
                     for (auto& BB : F) {
                         for (auto& I : BB) {
-                            llvm::CallInst* CI = llvm::dyn_cast<llvm::CallInst>(&I);
+                            llvm::CallInst* CI = llvm::dyn_cast<llvm::CallInst>(
+                                &I);
                             if (!CI)
                                 continue;
                             llvm::Function* callee = CI->getCalledFunction();
@@ -1059,8 +1121,9 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                 if (const char* fc = getenv("OSL_VK_FORCE_CS"))
                     cs = (unsigned)strtoul(fc, nullptr, 0);
                 group_cs[i] = cs;
-                fprintf(stderr, "[vulkan] group %zu closure ids:%s (set 0x%x)\n",
-                        i, seen.c_str(), cs);
+                fprintf(stderr,
+                        "[vulkan] group %zu closure ids:%s (set 0x%x)\n", i,
+                        seen.c_str(), cs);
             }
             for (auto& F : *g) {
                 if (!F.isDeclaration())
@@ -1072,7 +1135,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
             }
             prefixes[i] = prefix;
 
-            strip_alias_metadata (*g);
+            strip_alias_metadata(*g);
 
             if (llvm::Linker::linkModules(*render, std::move(g))) {
                 out_log = "linking group IR #" + std::to_string(i)
@@ -1081,11 +1144,11 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
             }
         }
 
-        llvm::Type* ptr1 = llvm::PointerType::get(ctx, 1);
-        llvm::Type* i32  = llvm::Type::getInt32Ty(ctx);
-        llvm::Type* vd   = llvm::Type::getVoidTy(ctx);
-        llvm::Value* null1
-            = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr1));
+        llvm::Type* ptr1   = llvm::PointerType::get(ctx, 1);
+        llvm::Type* i32    = llvm::Type::getInt32Ty(ctx);
+        llvm::Type* vd     = llvm::Type::getVoidTy(ctx);
+        llvm::Value* null1 = llvm::ConstantPointerNull::get(
+            llvm::cast<llvm::PointerType>(ptr1));
 
         // ---- osl_vk_shade_dispatch(ptr AS1 sg, i32 material, ptr AS1 base) --
         //
@@ -1126,40 +1189,38 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                 out_log = name + " has an unexpected signature";
                 return false;
             }
-            llvm::BasicBlock* bb
-                = llvm::BasicBlock::Create(ctx, "entry", dispatch);
+            llvm::BasicBlock* bb = llvm::BasicBlock::Create(ctx, "entry",
+                                                            dispatch);
             llvm::IRBuilder<> b(bb);
             // These two loads have to go in *before* the switch: the switch
             // terminates the entry block, and an instruction inserted after a
             // terminator is malformed IR that the verifier cannot even walk
             // (it took the whole module assembly down with an access violation
             // the first time they were emitted after it).
-            llvm::Type* i8t  = llvm::Type::getInt8Ty(ctx);
-            llvm::Type* i64t = llvm::Type::getInt64Ty(ctx);
-            llvm::Value* base = dispatch->getArg(2);
-            llvm::Value* stride
-                = b.CreateLoad(i32, b.CreateConstGEP1_32(
-                                         i8t, base,
-                                         (unsigned)offsetof(
-                                             osl_vk_abi::FrameParams,
-                                             iparam_stride)));
-            llvm::Value* region
-                = b.CreateLoad(i64t, b.CreateConstGEP1_32(
-                                          i8t, base,
-                                          (unsigned)offsetof(
-                                              osl_vk_abi::FrameParams,
-                                              iparam_offset)));
+            llvm::Type* i8t     = llvm::Type::getInt8Ty(ctx);
+            llvm::Type* i64t    = llvm::Type::getInt64Ty(ctx);
+            llvm::Value* base   = dispatch->getArg(2);
+            llvm::Value* stride = b.CreateLoad(
+                i32,
+                b.CreateConstGEP1_32(i8t, base,
+                                     (unsigned)offsetof(osl_vk_abi::FrameParams,
+                                                        iparam_stride)));
+            llvm::Value* region = b.CreateLoad(
+                i64t,
+                b.CreateConstGEP1_32(i8t, base,
+                                     (unsigned)offsetof(osl_vk_abi::FrameParams,
+                                                        iparam_offset)));
             llvm::SwitchInst* sw = b.CreateSwitch(
                 dispatch->getArg(1),
                 llvm::BasicBlock::Create(ctx, "none", dispatch),
                 (unsigned)allowed.size());
             for (size_t i : allowed) {
-                llvm::BasicBlock* cse = llvm::BasicBlock::Create(
-                    ctx, "mat" + std::to_string(i), dispatch);
-                sw->addCase(
-                    llvm::cast<llvm::ConstantInt>(
-                        llvm::ConstantInt::get(i32, (uint64_t)i)),
-                    cse);
+                llvm::BasicBlock* cse
+                    = llvm::BasicBlock::Create(ctx, "mat" + std::to_string(i),
+                                               dispatch);
+                sw->addCase(llvm::cast<llvm::ConstantInt>(
+                                llvm::ConstantInt::get(i32, (uint64_t)i)),
+                            cse);
                 llvm::IRBuilder<> cb(cse);
                 llvm::Value* gd = cb.CreateConstGEP1_32(
                     llvm::Type::getInt8Ty(ctx), dispatch->getArg(0),
@@ -1167,14 +1228,16 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                 // This case's block: `region + material * stride`.  A zero
                 // stride means the scene declares no interactive parameters at
                 // all, and null is what the dispatcher always passed then.
-                llvm::Value* off = cb.CreateAdd(
-                    region, cb.CreateMul(cb.getInt64((uint64_t)i),
-                                         cb.CreateSExt(stride, i64t)));
-                llvm::Value* ip = cb.CreateSelect(
-                    cb.CreateICmpNE(stride, cb.getInt32(0)),
-                    cb.CreateGEP(i8t, base, off), null1);
+                llvm::Value* off
+                    = cb.CreateAdd(region,
+                                   cb.CreateMul(cb.getInt64((uint64_t)i),
+                                                cb.CreateSExt(stride, i64t)));
+                llvm::Value* ip
+                    = cb.CreateSelect(cb.CreateICmpNE(stride, cb.getInt32(0)),
+                                      cb.CreateGEP(i8t, base, off), null1);
                 for (auto& ename : entries[i]) {
-                    llvm::Function* F = render->getFunction(prefixes[i] + ename);
+                    llvm::Function* F = render->getFunction(prefixes[i]
+                                                            + ename);
                     if (!F)
                         continue;
                     cb.CreateCall(F, { dispatch->getArg(0), gd, null1, null1,
@@ -1205,10 +1268,11 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
             for (size_t i = 0; i < entries.size(); ++i) {
                 std::vector<size_t> allowed { i };
                 for (int lg : light_groups)
-                    if (lg >= 0 && (size_t)lg < entries.size() && (size_t)lg != i)
+                    if (lg >= 0 && (size_t)lg < entries.size()
+                        && (size_t)lg != i)
                         allowed.push_back((size_t)lg);
-                if (!build_dispatch(
-                        "osl_vk_shade_dispatch_" + std::to_string(i), allowed))
+                if (!build_dispatch("osl_vk_shade_dispatch_" + std::to_string(i),
+                                    allowed))
                     return false;
             }
         }
@@ -1235,8 +1299,8 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
             if (llvm::Function* f = render->getFunction(name))
                 return f;
             if (llvm::GlobalAlias* ga = render->getNamedAlias(name))
-                if (auto* f
-                    = llvm::dyn_cast<llvm::Function>(ga->getAliaseeObject()))
+                if (auto* f = llvm::dyn_cast<llvm::Function>(
+                        ga->getAliaseeObject()))
                     return f;
             return nullptr;
         };
@@ -1248,8 +1312,8 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
         // material, `bucket_tail` closes the buckets, publishes the
         // vkCmdDispatchIndirect group counts and resets the cursors step.
         kernels.push_back({ "osl_kernel_compact", "osl_vk_wave_compact" });
-        kernels.push_back({ "osl_kernel_bucket_tail",
-                            "osl_vk_wave_bucket_tail" });
+        kernels.push_back(
+            { "osl_kernel_bucket_tail", "osl_vk_wave_bucket_tail" });
         auto closure_set_tag = [&](size_t i) -> std::string {
             const unsigned cs = group_cs[i];
             if (cs == osl_vk_abi::kClosureSetBG)
@@ -1268,14 +1332,14 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
             return "_all";
         };
         for (size_t i = 0; i < entries.size(); ++i) {
-            std::string impl
-                = "osl_vk_wave_shade" + std::to_string(i) + closure_set_tag(i);
+            std::string impl = "osl_vk_wave_shade" + std::to_string(i)
+                               + closure_set_tag(i);
             if (!find_body(impl))
                 impl = "osl_vk_wave_shade" + std::to_string(i) + "_all";
             kernels.push_back({ "osl_kernel_shade" + std::to_string(i), impl });
         }
-        llvm::FunctionType* ktype
-            = llvm::FunctionType::get(vd, { ptr1 }, false);
+        llvm::FunctionType* ktype = llvm::FunctionType::get(vd, { ptr1 },
+                                                            false);
         for (auto& ks : kernels) {
             llvm::Function* impl = find_body(ks.second);
             if (!impl) {
@@ -1287,8 +1351,8 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                 ktype, llvm::GlobalValue::ExternalLinkage, ks.first, *render);
             kernel->setCallingConv(llvm::CallingConv::SPIR_KERNEL);
             {
-                llvm::BasicBlock* bb
-                    = llvm::BasicBlock::Create(ctx, "entry", kernel);
+                llvm::BasicBlock* bb = llvm::BasicBlock::Create(ctx, "entry",
+                                                                kernel);
                 llvm::IRBuilder<> b(bb);
                 b.CreateCall(impl, { kernel->getArg(0) });
                 b.CreateRetVoid();
@@ -1304,13 +1368,12 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
             {
                 llvm::Type* i32ty = llvm::Type::getInt32Ty(ctx);
                 auto* md          = llvm::MDNode::get(
-                    ctx,
-                    { llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
-                          i32ty, osl_vk_abi::kWorkgroupSize)),
-                      llvm::ConstantAsMetadata::get(
-                          llvm::ConstantInt::get(i32ty, 1)),
-                      llvm::ConstantAsMetadata::get(
-                          llvm::ConstantInt::get(i32ty, 1)) });
+                    ctx, { llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                               i32ty, osl_vk_abi::kWorkgroupSize)),
+                           llvm::ConstantAsMetadata::get(
+                               llvm::ConstantInt::get(i32ty, 1)),
+                           llvm::ConstantAsMetadata::get(
+                               llvm::ConstantInt::get(i32ty, 1)) });
                 kernel->setMetadata("reqd_work_group_size", md);
             }
         }
@@ -1356,12 +1419,12 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                 llvm::legacy::PassManager pm;
                 pm.add(llvm::createGlobalDCEPass());
                 pm.run(*render);
-                fprintf(stderr,
-                        "[vulkan] prune: functions %zu -> %zu\n", nfuncs_mid,
-                        render->size());
+                fprintf(stderr, "[vulkan] prune: functions %zu -> %zu\n",
+                        nfuncs_mid, render->size());
             }
         }
         stamp("prune");
+        stamp_digest("prune", *render);
 
         // Everything else has to be inlined: clspv can only attribute a pointer
         // to the storage buffer when the chain from the kernel argument is still
@@ -1391,9 +1454,9 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
         // not grow any further than clspv's own AlwaysInliner would take it.
         {
             const llvm::DataLayout& DL = render->getDataLayout();
-            bool changed = false;
-            int ninline  = 0;
-            int nfold    = 0;
+            bool changed               = false;
+            int ninline                = 0;
+            int nfold                  = 0;
 
             // Collect the call sites first, then inline them in a second
             // pass.  Inlining a callee that contains control flow splits the
@@ -1455,11 +1518,13 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                         auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
                         if (!li || li->isVolatile() || li->isAtomic())
                             continue;
-                        llvm::Constant* ptr = constant_pointer(li->getPointerOperand());
+                        llvm::Constant* ptr = constant_pointer(
+                            li->getPointerOperand());
                         if (!ptr)
                             continue;
                         llvm::Constant* val
-                            = llvm::ConstantFoldLoadFromConstPtr(ptr, li->getType(),
+                            = llvm::ConstantFoldLoadFromConstPtr(ptr,
+                                                                 li->getType(),
                                                                  DL);
                         if (val) {
                             li->replaceAllUsesWith(val);
@@ -1475,6 +1540,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
             (void)changed;
         }
         stamp("alwaysinline+constarg");
+        stamp_digest("constarg", *render);
 
         // The last step the per-group path runs before clspv, and the batch
         // path was missing: rewrite every address-space-0 pointer to generic
@@ -1557,8 +1623,8 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
 
             for (auto* ci : calls) {
                 llvm::IRBuilder<> b(ci);
-                llvm::Value* x  = ci->getArgOperand(0);
-                llvm::Type* ty  = x->getType();
+                llvm::Value* x       = ci->getArgOperand(0);
+                llvm::Type* ty       = x->getType();
                 llvm::Function* sinf = ocl_builtin("_Z3sinf", ty);
                 llvm::Function* cosf = ocl_builtin("_Z3cosf", ty);
                 if (!sinf || !cosf) {
@@ -1569,8 +1635,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                     cosf = llvm::Intrinsic::getOrInsertDeclaration(
                         render.get(), llvm::Intrinsic::cos, { ty });
                 }
-                llvm::Value* s = b.CreateCall(
-                    sinf, { x });
+                llvm::Value* s = b.CreateCall(sinf, { x });
                 llvm::Value* c = b.CreateCall(cosf, { x });
                 // IRBuilder emits calls in the default C convention; the
                 // builtins are declared spir_func, and a call whose convention
@@ -1597,8 +1662,8 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                     }
                 } else {
                     llvm::Value* v = llvm::UndefValue::get(ci->getType());
-                    v = b.CreateInsertValue(v, s, 0);
-                    v = b.CreateInsertValue(v, c, 1);
+                    v              = b.CreateInsertValue(v, s, 0);
+                    v              = b.CreateInsertValue(v, c, 1);
                     ci->replaceAllUsesWith(v);
                 }
                 ci->eraseFromParent();
@@ -1606,14 +1671,15 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
             // Drop the unreferenced declaration, so clspv never sees the name.
             std::vector<llvm::Function*> dead;
             for (auto& F : *render)
-                if (F.isDeclaration() && F.getIntrinsicID()
-                                              == llvm::Intrinsic::sincos
+                if (F.isDeclaration()
+                    && F.getIntrinsicID() == llvm::Intrinsic::sincos
                     && F.use_empty())
                     dead.push_back(&F);
             for (auto* F : dead)
                 F->eraseFromParent();
         }
 
+        stamp_digest("sincos", *render);
         // clspv never finishes on the microfacet kernel's raw shape: a loop
         // whose trip count is one of two closure slots, each carrying a full
         // Beckmann evaluation.  Spending an instcombine round here is cheaper
@@ -1633,7 +1699,9 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
             if (!getenv("OSL_VK_NO_IC")) {
                 const int ncc = align_call_conventions(*render);
                 strip_noundef(*render);
+                stamp_digest("cc", *render);
                 const int nkeep = instcombine_guarded(*render);
+                stamp_digest("ic", *render);
                 if (getenv("OSL_VK_CC_TRACE"))
                     fprintf(stderr,
                             "[vulkan] realigned %d call convention(s), kept %d "
@@ -1651,6 +1719,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
         // comparisons.  The Intel driver refuses the whole module at pipeline
         // creation when that capability is present.
         stamp("align+instcombine");
+        stamp_digest("instcombine", *render);
         {
             const int nfixed  = restore_array_geps(*render);
             const int nmerged = merge_selected_allocas(*render);
@@ -1661,11 +1730,12 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
                 *render, getenv("OSL_VULKAN_LEGALIZE_TRACE") != nullptr);
             if (nmerged || nfolded || nfixed || nnull || ngp || ndead
                 || getenv("OSL_VULKAN_LEGALIZE_TRACE"))
-                fprintf(stderr,
-                        "[vulkan] merged %d alloca pair(s), folded %d GEP chain(s),"
-                        " restored %d array GEP(s), folded %d null test(s),"
-                        " %d inttoptr GEP(s), erased %d dead instruction(s)\n",
-                        nmerged, nfolded, nfixed, nnull, ngp, ndead);
+                fprintf(
+                    stderr,
+                    "[vulkan] merged %d alloca pair(s), folded %d GEP chain(s),"
+                    " restored %d array GEP(s), folded %d null test(s),"
+                    " %d inttoptr GEP(s), erased %d dead instruction(s)\n",
+                    nmerged, nfolded, nfixed, nnull, ngp, ndead);
         }
 
         // The device module is never debugged through clspv -- that would need
@@ -1675,6 +1745,7 @@ bool vulkan_build_render_module (const std::vector<std::string>& group_ir,
         // was in SimplifyPointerBitcastPass and is fixed.)
         llvm::StripDebugInfo(*render);
         stamp("pointer-legalize");
+        stamp_digest("legalize", *render);
 
         llvm::raw_string_ostream os(out_ir);
         render->print(os, nullptr);
