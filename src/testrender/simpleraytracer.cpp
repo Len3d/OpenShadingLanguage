@@ -1301,7 +1301,7 @@ namespace {
 // authority (vulkan_abi_check.cpp static_asserts it against OSL::ShaderGlobals
 // at build time); it is repeated here because that header is internal to
 // liboslexec and not installed.
-const size_t kShadeBlockStride = 640;
+const size_t kShadeBlockStride = 656;
 
 }  // namespace
 
@@ -3489,6 +3489,51 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
             errhandler().errorfmt("[vulkan] sample {} read-back failed: {}", s,
                                   err);
             return false;
+        }
+        // One digest per sample.  The frame is supposed to be a pure function of
+        // the scene and the sample index, so two runs of the same command must
+        // print the same line; a difference here is the shortest path to the
+        // sample that first diverged.
+        {
+            const unsigned char* raw = (const unsigned char*)one.data();
+            size_t nbytes            = one.size() * sizeof(float);
+            unsigned long long h     = 1469598103934665603ull;
+            for (size_t i = 0; i < nbytes; ++i)
+                h = (h ^ raw[i]) * 1099511628211ull;
+            fprintf(stderr, "[vulkan] sample %2d digest %016llx\n", s, h);
+        }
+        // The closure pool is per invocation and the blocks are adjacent, so a
+        // bump that walks past `kArenaCapacity` lands in the next pixel's
+        // `ShaderGlobals`.  `arena_bump` refuses those and counts them instead;
+        // this is where the count becomes visible.  `arena_high` is the deepest
+        // the cursor ever went, i.e. the number the pool should be sized from.
+        if (getenv("OSL_VK_ARENA_SCAN")) {
+            std::vector<char> ab(npix * (size_t)kShadeBlockStride);
+            if (m_vk->download(fp.arena_offset, ab.data(), ab.size(), err)) {
+                int hi = 0, hi_px = -1, refused = 0, over_px = 0;
+                for (size_t i = 0; i < npix; ++i) {
+                    int h, o;
+                    memcpy(&h,
+                           ab.data() + i * kShadeBlockStride + kArenaHighOffset,
+                           4);
+                    memcpy(&o,
+                           ab.data() + i * kShadeBlockStride + kArenaOverOffset,
+                           4);
+                    if (h > hi) {
+                        hi    = h;
+                        hi_px = (int)i;
+                    }
+                    if (o > 0) {
+                        refused += o;
+                        ++over_px;
+                    }
+                }
+                fprintf(stderr,
+                        "[vulkan] arena: s%d npix=%zu high=%d @px%d refused=%d "
+                        "in %d block(s) cap=%d\n",
+                        s, npix, hi, hi_px, refused, over_px,
+                        (int)kArenaCapacity);
+            }
         }
         // Per-sample dump of one pixel, for chasing a value that only one of
         // the four samples contributes (a silhouette flip, a stray light

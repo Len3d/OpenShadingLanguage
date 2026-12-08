@@ -155,10 +155,28 @@ inline void arena_set_root(GlobalPtr sg, long long off)
 inline GlobalPtr arena_bump(GlobalPtr sg, long long size, long long* off_out)
 {
     long long off = arena_cursor(sg);
-    GlobalPtr p   = (GlobalPtr)sg + kOffPool + off;
+    long long end = off + size;
+    // The pool lives inside a per-invocation block and the blocks are adjacent,
+    // so a bump that walks past `kArenaCapacity` does not land in slack: it
+    // lands in the next pixel's `ShaderGlobals.P` (block offset 0) or in this
+    // block's own live `groupdata` (block offset kGroupDataOffset).  Refuse the
+    // allocation and count it instead of writing there.  Handing back the front
+    // of the pool keeps the damage inside this invocation, which makes the frame
+    // wrong but reproducible; the host reports `arena_over` so the pool gets
+    // sized from data rather than from hope.
+    if (end > (long long)kArenaCapacity) {
+        *(GlobalIntPtr)((GlobalPtr)sg + kArenaOverOffset)
+            = *(GlobalIntPtr)((GlobalPtr)sg + kArenaOverOffset) + 1;
+        if (off_out)
+            *off_out = 0;
+        return (GlobalPtr)sg + kOffPool;
+    }
+    GlobalPtr p = (GlobalPtr)sg + kOffPool + off;
     if (off_out)
         *off_out = off;
-    arena_set_cursor(sg, off + size);
+    if ((int)end > *(GlobalIntPtr)((GlobalPtr)sg + kArenaHighOffset))
+        *(GlobalIntPtr)((GlobalPtr)sg + kArenaHighOffset) = (int)end;
+    arena_set_cursor(sg, end);
     return p;
 }
 

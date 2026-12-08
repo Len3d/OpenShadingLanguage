@@ -90,10 +90,12 @@ static_assert(offsetof(ShaderGlobals, Ci) == 288,
 // them here turns "computed by hand" into "checked at every build".
 static_assert(sizeof(ShaderGlobals) == 312,
               "ShaderGlobals is no longer 312 bytes");
-static_assert(osl_vk_abi::kShadeBlockStride == 640,
-              "ShadeBlock stride is no longer 640 bytes");
+static_assert(osl_vk_abi::kShadeBlockStride == 656,
+              "ShadeBlock stride is no longer 656 bytes");
 static_assert(osl_vk_abi::kGroupDataOffset == 576,
               "the group-data block must start right after the closure pool");
+static_assert(osl_vk_abi::kArenaCapacity == 256,
+              "the closure pool is no longer 256 bytes");
 
 // The closure pool must start 16-byte aligned: the device allocator no longer
 // rounds its cursor (that would need ptrtoint/inttoptr, which SPIR-V forbids

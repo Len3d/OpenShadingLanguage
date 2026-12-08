@@ -329,10 +329,6 @@ llvm::Type* Retyper::mapType(llvm::Type* T)
         if (el != VT->getElementType())
             result = llvm::FixedVectorType::get(el, VT->getNumElements());
     } else if (auto* ST = llvm::dyn_cast<llvm::StructType>(T)) {
-        // Identified structs are owned by their name and cannot be recreated;
-        // if any field would change we leave the struct alone (its fields are
-        // then still reachable through the field access instructions, which
-        // this pass rewrites individually).
         if (ST->isLiteral()) {
             llvm::SmallVector<llvm::Type*, 8> els;
             bool changed = false;
@@ -343,6 +339,42 @@ llvm::Type* Retyper::mapType(llvm::Type* T)
             }
             if (changed)
                 result = llvm::StructType::get(m_ctx, els, ST->isPacked());
+        } else if (!ST->isOpaque()) {
+            // An identified struct *can* be recreated -- under another name --
+            // and it has to be: leaving it alone kept its fields in the clspv
+            // storage class, so every `getelementptr` through one of them
+            // produced a pointer that the codegen step then translated to 11,
+            // while the same body reached the buffer through 14 everywhere
+            // else.  `%struct.SceneView` alone accounts for ~15 such fields
+            // per signature, and the two views were 14,888 occurrences of
+            // `addrspace(1)` in the legalized module.
+            //
+            // The shell is created and cached *before* the fields are mapped
+            // because a struct may refer to itself (a node holding a pointer
+            // to the next one); recursing first would not terminate.  The
+            // layout does not change -- a pointer is 8 bytes in every one of
+            // these spaces -- so values built against the old type stay
+            // bit-compatible.
+            std::string nm
+                = (ST->hasName() ? ST->getName() : llvm::StringRef("anon")).str()
+                  + ".as" + std::to_string(device_pointer_as());
+            llvm::StructType* NS = llvm::StructType::create(m_ctx, nm);
+            m_types[T]           = NS;
+            llvm::SmallVector<llvm::Type*, 16> els;
+            bool changed = false;
+            for (auto* E : ST->elements()) {
+                llvm::Type* NE = mapType(E);
+                changed |= (NE != E);
+                els.push_back(NE);
+            }
+            if (changed) {
+                NS->setBody(els, ST->isPacked());
+                result = NS;
+            } else {
+                result     = T;
+                m_types[T] = T;
+            }
+            return result;
         }
     }
 
@@ -653,14 +685,66 @@ llvm::Value* Retyper::recreate(llvm::Instruction& I, llvm::IRBuilder<>& B,
             uint64_t off = m_scratch_off;
             uint64_t size = M.getDataLayout().getTypeAllocSize(ET);
             m_scratch_off = (off + size + 15) & ~(uint64_t)15;
-            if (m_scratch_off > (uint64_t)osl_vk_abi::kKernelScratchStride)
+            if (m_scratch_off > (uint64_t)osl_vk_abi::kKernelScratchStride) {
                 log += "kernel scratch overflow in " + m_new_fn->getName().str()
                        + "\n";
-            Function* scratch = kernelScratchFn();
-            llvm::Value* args[2] = { m_new_fn->getArg(0), B.getInt64(off) };
-            return B.CreateCall(
-                scratch->getFunctionType(), scratch,
-                llvm::ArrayRef<llvm::Value*>(args, 2), AI.getName());
+                if (getenv("OSL_VULKAN_SCRATCH_TRACE"))
+                    fprintf(stderr,
+                            "[legalize] kernel scratch overflow: %s off=%llu "
+                            "stride=%d\n",
+                            m_new_fn->getName().str().c_str(),
+                            (unsigned long long)m_scratch_off,
+                            (int)osl_vk_abi::kKernelScratchStride);
+            }
+            // `wave_shade_body(base, slice, pix)` is the one kernel whose lanes
+            // are not pixels: it is entered through a bucket, so the lane index
+            // is a slot number, and the same pixel lands on a different lane
+            // every wave.  Keying its storage by lane therefore hands two
+            // pixels the same bytes and moves a pixel to a different slice every
+            // wave, which is what made a frame differ from run to run.  The
+            // caller passes the address of this pixel's slice as the second
+            // argument; here it only has to add the build-time offset.
+            //
+            // Deliberately a GEP and not a call to a runtime helper: the helper
+            // would have to be injected here, after the module's prune stage,
+            // and a symbol nothing references is already gone by then (that is
+            // why an earlier pixel-keyed helper produced a call to a function
+            // the SPIR-V module did not contain, and the device was lost on the
+            // first bounce with a nonzero pixel).
+            llvm::Value* slice = nullptr;
+            if (m_new_fn->arg_size() == 3
+                && m_new_fn->getArg(1)->getType()->isPointerTy()
+                && m_new_fn->getName().contains("wave_shade_body")) {
+                slice = B.CreateGEP(B.getInt8Ty(), m_new_fn->getArg(1),
+                                    B.getInt64(off), AI.getName());
+            } else {
+                Function* scratch    = kernelScratchFn();
+                llvm::Value* args[2] = { m_new_fn->getArg(0), B.getInt64(off) };
+                slice = B.CreateCall(scratch->getFunctionType(), scratch,
+                                     llvm::ArrayRef<llvm::Value*>(args, 2),
+                                     AI.getName());
+            }
+            // An `alloca` is uninitialized, and on a private stack that is
+            // harmless: the value is dead unless the program stores first, and
+            // the CPU backend behaves the same way.  Here the slice is the
+            // same `wf_scratch` address this lane used in the previous
+            // dispatch, so "uninitialized" means "whatever the previous
+            // material's invocation left there", and the frame changes from run
+            // to run with no shader difference to explain it.
+            //
+            // Zero the slice where it is handed out.  For an uninitialized
+            // alloca any value is legal, and zero is the only one that does not
+            // depend on which kernel ran before this one.
+            if (!getenv("OSL_VULKAN_NO_SCRATCH_ZERO")) {
+                llvm::Value* z = llvm::ConstantInt::get(B.getInt32Ty(), 0);
+                uint64_t zsize = (size + 3) & ~(uint64_t)3;
+                for (uint64_t o = 0; o < zsize; o += 4) {
+                    llvm::Value* q = B.CreateGEP(B.getInt8Ty(), slice,
+                                                 B.getInt64(o));
+                    B.CreateStore(z, q);
+                }
+            }
+            return slice;
         }
         Value* sg = arenaBase();
         if (sg) {
@@ -3411,8 +3495,44 @@ static int lower_remaining_allocas (llvm::Module& M, int& over, int& skipped)
         // also has no per-invocation arena of its own to hand them to -- its
         // first argument is whatever object it operates on -- so rewriting them
         // here would put their storage inside that object.
-        if (!kernel)
+        if (!kernel) {
+            // ... with one exception that is not an optimization but a
+            // correctness trap.  A helper's `alloca` stays a `Function`
+            // variable, which is fine while the function itself is the only one
+            // reading and writing it.  It is *not* fine when the address escapes
+            // into a call and the callee stores through it: LLVM's SPIR-V
+            // backend emits that store against private storage that the caller
+            // then reads back as an unrelated value, and only on some runs --
+            // measured on the Intel UHD driver as a cosine sample that returned
+            // pdf 0.2325 on one run and a stale denormal on the next, with every
+            // input bit identical.  Nothing here can rewrite those allocas (the
+            // helper has no frame pointer to hand them to), so the rule is that
+            // every function taking a pointer to a caller's local must be
+            // inlined; this counts the ones that are not, so a regression shows
+            // up as a number instead of as an image that changes between runs.
+            int escaping = 0;
+            for (BasicBlock& BB : F)
+                for (Instruction& I : BB) {
+                    auto* AI = dyn_cast<AllocaInst>(&I);
+                    if (!AI)
+                        continue;
+                    for (User* U : AI->users())
+                        if (isa<CallInst>(U)) {
+                            ++escaping;
+                            break;
+                        }
+                }
+            if (escaping
+                && (getenv("OSL_VULKAN_SCRATCH_TRACE")
+                    || getenv("OSL_VULKAN_LEGALIZE_TRACE")))
+                fprintf(
+                    stderr,
+                    "[legalize] helper %s escapes %d alloca(s) into a call\n",
+                    F.getName().str().c_str(), escaping);
+            if (escaping)
+                ++skipped;
             continue;
+        }
         std::vector<AllocaInst*> All;
         for (BasicBlock& BB : F)
             for (Instruction& I : BB)
@@ -3447,9 +3567,14 @@ static int lower_remaining_allocas (llvm::Module& M, int& over, int& skipped)
             AI->eraseFromParent();
             ++lowered;
         }
-        if (top && getenv("OSL_VULKAN_LLVM_SPIRV_TRACE"))
-            fprintf(stderr, "[legalize] scratch %s needs %llu byte(s)\n",
-                    F.getName().str().c_str(), (unsigned long long)top);
+        if (top
+            && (getenv("OSL_VULKAN_LLVM_SPIRV_TRACE")
+                || getenv("OSL_VULKAN_SCRATCH_TRACE")))
+            fprintf(stderr,
+                    "[legalize] scratch %s needs %llu byte(s), stride %d%s\n",
+                    F.getName().str().c_str(), (unsigned long long)top,
+                    (int)osl_vk_abi::kKernelScratchStride,
+                    over ? "  *** OVER ***" : "");
     }
     return lowered;
 }

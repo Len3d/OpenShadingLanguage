@@ -188,7 +188,16 @@ scan_address_spaces (const std::string& text)
 static std::string storage_buffer_address_space (const std::string& ir)
 {
     static const std::string from = "addrspace(1)";
-    static const std::string to   = "addrspace(11)";
+    // What still says 1 here is what the legalizer did not rebuild: the fields
+    // of an identified struct (`%struct.SceneView`, see mapType) and the
+    // signatures of runtime functions it only calls.  Those are translated to
+    // 11 -- the storage-buffer class -- and never to 14: a global variable in
+    // the physical class needs an `OpConvertUToPtr` initialiser with the
+    // buffer's device address, which the text cannot supply, and the driver
+    // rejects the dispatch with VK_ERROR_DEVICE_LOST (measured).  Closing the
+    // gap belongs in mapType, which is where the address space is decided for
+    // everything it rebuilds.
+    static const std::string to = "addrspace(11)";
     std::string out;
     out.reserve(ir.size() + ir.size() / 64);
     size_t pos = 0;
@@ -1321,6 +1330,13 @@ vulkan_compile_ir_via_llvm (const std::string& ir_text,
     const std::string& ir
         = shaped_ir.empty() ? ir_text : shaped_ir;
 
+    if (const char* dump = getenv("OSL_VULKAN_DUMP_SHAPED_IR")) {
+        std::error_code ec;
+        llvm::raw_fd_ostream dump_os(dump, ec, llvm::sys::fs::OF_Text);
+        if (!ec)
+            dump_os << ir;
+    }
+
     std::unique_ptr<llvm::MemoryBuffer> buf = llvm::MemoryBuffer::getMemBuffer(
         ir, "vulkan-device.ll", /*RequiresNullTerminator=*/false);
     llvm::LLVMContext ctx;
@@ -1328,7 +1344,11 @@ vulkan_compile_ir_via_llvm (const std::string& ir_text,
     std::unique_ptr<llvm::Module> M = llvm::parseIR(
         buf->getMemBufferRef(), diag, ctx);
     if (!M) {
-        out_log = "IR parse failed: " + diag.getMessage().str();
+        // The line number is the only way to tell which of the two views of the
+        // buffer the parser is objecting to; the message alone names a value
+        // number that means nothing outside this module.
+        out_log = "IR parse failed: " + diag.getMessage().str() + " (line "
+                  + std::to_string(diag.getLineNo()) + ")";
         return false;
     }
 

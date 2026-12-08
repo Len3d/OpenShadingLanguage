@@ -210,13 +210,40 @@ struct ShadeBlock {
     /// argument.  It sits *after* the pool on purpose: the bump allocator only
     /// ever grows upward from `closure_pool`, so it can never overlap this.
     char groupdata[kGroupDataSize];
+    /// Bump-allocator accounting, read back by the host after a frame.
+    ///
+    /// `arena_high` is the deepest the cursor ever went in this block, so the
+    /// host can size the pool from measurements instead of from a guess.
+    /// `arena_over` counts the allocations `arena_bump` had to refuse because
+    /// they would have left the block -- which, since blocks are adjacent, means
+    /// landing in the *next* pixel's `ShaderGlobals.P` and corrupting an
+    /// invocation that is running concurrently.  Both stay at zero for a block
+    /// whose pool is big enough.
+    int arena_high;
+    int arena_over;
 };
+
+/// Bytes an invocation may bump out of `closure_pool`.
+///
+/// Deliberately *not* pool + groupdata: `groupdata` is live layer-parameter
+/// storage, so the arena must stop before it.  `arena_bump` enforces this.
+static const int kArenaCapacity = kClosurePoolSize;
+
+/// Offsets of the accounting fields above, for the device runtime (which reaches
+/// them through the block base rather than through a `ShadeBlock*`).
+/// Defined below, next to the offsets they are derived from.
 
 /// Offset of the group-data block inside a ShadeBlock; the module builder hands
 /// exactly this address to every group entry point.  Spelled out instead of
 /// `offsetof` because this header includes nothing at all.
 static const int kGroupDataOffset =
     (int)sizeof(ShaderGlobals) + 8 + kClosurePoolSize;
+
+/// Offsets of `ShadeBlock::arena_high` / `arena_over`.  The device runtime
+/// reaches them through the block base, because it only ever holds a
+/// `ShaderGlobals*` (see kOffPool in vulkan_shadeops.cpp).
+static const int kArenaHighOffset = kGroupDataOffset + kGroupDataSize;
+static const int kArenaOverOffset = kArenaHighOffset + 4;
 
 /// Distance between consecutive ShadeBlocks, rounded up so every block starts
 /// on a 16-byte boundary (storage-buffer friendly, and keeps `sg` -- which

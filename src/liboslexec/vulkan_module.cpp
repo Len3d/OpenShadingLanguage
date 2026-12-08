@@ -1437,6 +1437,22 @@ vulkan_build_render_module(const std::vector<std::string>& group_ir,
             F.addFnAttr(llvm::Attribute::AlwaysInline);
         }
 
+        // The attribute above is only a *tag*.  clspv runs its own always
+        // inliner and reads it; this pipeline hands the module to LLVM's SPIR-V
+        // backend instead, which runs no inliner at all, so the tag alone leaves
+        // every helper standing as a function -- and with it a `ptr` parameter
+        // that on this path is a PhysicalStorageBuffer value the driver has to
+        // rebuild across the call.  A function whose body must not survive
+        // separately therefore carries its own `always_inline` at the
+        // definition, where LLVM honours it at the call site (vulkan_render.cpp:
+        // `fast_sincos_vk`, `to_unit_disk_vk`, `pixar_frame`,
+        // `sample_cosine_hemisphere`).  Inlining those deletes the boundary: the
+        // allocas land in the kernel, where the legalizer hands each one a
+        // build-time offset inside that invocation's own `wf_scratch` slice, so a
+        // store and the load that follows it cannot disagree.  Inlining the whole
+        // module instead is not an option: 1.47M words of SPIR-V and the driver
+        // loses the device.
+
         // A shader constant handed to a shadeop -- `noise(vector(0.3,0.5,0.2))`
         // is the case that exposed this -- arrives as a pointer to a
         // module-scope constant.  Legalization moves every constant global to

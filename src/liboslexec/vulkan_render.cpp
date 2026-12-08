@@ -783,7 +783,8 @@ inline float vk_clampf(float v, float lo, float hi)
 /// sampler feeds its result straight into the sampled direction.  Two separate
 /// sin()/cos() calls would not match this, and they would also get fused into
 /// `llvm.sincos.f32`, which clspv cannot lower.
-inline void fast_sincos_vk(float x, float& sine, float& cosine)
+inline __attribute__((always_inline)) void
+fast_sincos_vk(float x, float& sine, float& cosine)
 {
     int q      = (int)vk_fast_rint(x * 0.318309886f);  // 1/pi
     float qf   = (float)q;
@@ -816,7 +817,17 @@ inline void fast_sincos_vk(float x, float& sine, float& cosine)
 /// argument order of fast_sincos -- it writes the *sine* into its first output,
 /// so `x` below ends up holding sin(phi) and `y` cos(phi), exactly as the CPU's
 /// version does.
-inline void to_unit_disk_vk(float& x, float& y)
+/// The `always_inline` is load bearing, not an optimization hint.  Both of this
+/// function's out-parameters are references, so a caller that does not inline it
+/// keeps its own `float pc` in private memory and this function stores into it
+/// from the outside.  Private storage that one function writes and another reads
+/// back is not reliable through the SPIR-V backend: the read can come back with
+/// an unrelated value, and it does so only on some runs, because what it reads
+/// is whatever the driver last left in that lane's private memory.  That is how
+/// a cosine sample with identical inputs produced a pdf of 1e-43 on one run and
+/// the correct 0.2325 on the next.  Inlined, the same values stay in registers.
+inline __attribute__((always_inline)) void
+to_unit_disk_vk(float& x, float& y)
 {
     const float PI_OVER_4 = 0.785398163f;
     const float PI_OVER_2 = 1.570796327f;
@@ -842,7 +853,8 @@ inline void to_unit_disk_vk(float& x, float& y)
 /// TangentFrame::from_normal (sampling.h:17-26), the Pixar orthonormal basis.
 /// The basis matters as much as the disk mapping: the same (x,y) put through a
 /// different basis is a different direction.
-inline void pixar_frame(const Vec3& n, Vec3& u, Vec3& v)
+inline __attribute__((always_inline)) void
+pixar_frame(const Vec3& n, Vec3& u, Vec3& v)
 {
     // The CPU uses copysignf(1.0f, n.z), i.e. it reads the *sign bit* of n.z.
     // A face normal whose z is a negative zero (the right wall of the cornell
@@ -884,9 +896,9 @@ inline void lobe_frame_vk(const Vec3& Z, const Vec3& Xraw, Vec3& X, Vec3& Y)
 /// allocate from.  The pass picks the first pointer argument, and without an
 /// `sg` it picked the `sret` slot, whose bump cursor (at `sret + 216`) is
 /// unrelated memory -- the allocation then landed wherever that word pointed.
-inline Vec3 sample_cosine_hemisphere(VK_GLOBAL ShaderGlobals* sg,
-                                     const Vec3& n, float rndx, float rndy,
-                                     float& pdf)
+inline __attribute__((always_inline)) Vec3
+sample_cosine_hemisphere(VK_GLOBAL ShaderGlobals* sg, const Vec3& n, float rndx,
+                         float rndy, float& pdf)
 {
     (void)sg;
     to_unit_disk_vk(rndx, rndy);
@@ -6192,6 +6204,32 @@ extern "C" GlobalPtr osl_vk_kernel_scratch(GlobalPtr base, long long off)
 }
 
 
+/// The slice this invocation's stack objects live in, keyed by the pixel it
+/// shades rather than by its lane index.
+///
+/// Only the un-compacted passes (gen, intersect, compact, bucket tail) have
+/// lane == pixel.  The shading dispatches read their pixel out of a bucket, so
+/// lane 0 of material 3 is a different pixel from lane 0 of material 7, and the
+/// same pixel lands in a different lane every wave as the bucket order changes.
+/// Keying those slices by lane therefore lets one pixel's stack objects share
+/// bytes with another's -- which is what the run-to-run differences were: a
+/// value written by one pixel's sample read back by another's, and zeroing the
+/// region from the host made the frame reproducible because there was nothing
+/// left to read.  The pixel is already an argument of `wave_shade_body`, so the
+/// caller hands the address of this pixel's block to it and the legalizer adds
+/// the build-time offset; nothing on the device calls this function, it only
+/// documents the layout that `wave_shade_entry` computes.
+inline GlobalPtr
+osl_vk_shade_slice(GlobalPtr base, unsigned long long pix)
+{
+    VK_GLOBAL const FrameParams* p
+        = (VK_GLOBAL const FrameParams*)(base + kFrameParamsOffset);
+
+    return base + (unsigned long long)p->wf_scratch
+           + pix * (unsigned long long)kKernelScratchStride;
+}
+
+
 extern "C" void osl_vk_wave_gen(GlobalPtr base)
 {
     VK_GLOBAL const FrameParams* p
@@ -6382,9 +6420,15 @@ extern "C" void osl_vk_wave_intersect(GlobalPtr base)
 /// produce.  Everything below that is gated on a closure id is either
 /// `if constexpr (CS & ...)` or a runtime flag that is only ever set inside
 /// such a block, so a family the material cannot emit costs no code.
-template <int MAT, unsigned CS>
-void wave_shade_body(GlobalPtr base, unsigned pix)
+template<int MAT, unsigned CS>
+void
+wave_shade_body(GlobalPtr base, GlobalPtr slice, unsigned pix)
 {
+    // `slice` is this pixel's private block of `wf_scratch`, and the legalizer
+    // rewrites every `alloca` in this body into an offset inside it.  The
+    // parameter itself is never read here: keying the storage by pixel instead
+    // of by lane is the whole point, and the pass needs it as an argument.
+    (void)slice;
     constexpr bool HAS_MF   = (CS & CS_MF) != 0;
     constexpr bool HAS_WARD = (CS & CS_WARD) != 0;
     constexpr bool HAS_DIFF = (CS & CS_DIFF) != 0;
@@ -6491,21 +6535,6 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
         wf_ip(base, p->wf_nee_pending)[pix] = 0;
     }
 
-    // TEMP-DIAG: NEE hand-off state as this invocation saw it, before any of
-    // the path logic below can return early.
-    //
-    // Written unconditionally, not behind `if (p->wf_dbg)`: a diamond whose
-    // merge block is the next diamond (the early return below) is wired to the
-    // exit, so with the counters off the false path left the body entirely and
-    // nothing downstream of this point ever ran -- no radiance, no next ray.
-    // Three stores per pixel per wave buy a body that cannot be skipped.
-    {
-        VK_GLOBAL int* d = wf_ip(base, p->wf_dbg) + pix * kDbgIntsPerPixel;
-        d[8]             = pending;
-        d[9]             = wf_icp(base, p->wf_vis_l)[pix];
-        d[10]            = (int)(out[pix * 4 + 0] * 1024.0f) + 100000;
-    }
-
     if (!r.active)
         return;
     // Resume the per-sample sampler where the generation pass left it.
@@ -6567,6 +6596,23 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             L = add(L, mulv(w, Le));
         }
     } else {
+        // Start this bounce with a fresh closure pool.  `sg` is the pixel's
+        // ShadeBlock: the same 648 bytes every bounce of this pixel and the
+        // next frame's pixel use, so the arena cursor at kOffRenderstate is
+        // whatever the previous bounce left there -- or, on the first bounce of
+        // a fresh process, whatever the driver handed out for the buffer.  The
+        // cursor says where the next closure goes, so it has to start at 16:
+        // the first 16 bytes of the pool hold this block's address and the
+        // texture table (written just above) and are never handed out.
+        //
+        // The background branch below already does this; the surface path did
+        // not, which let the pool run past its 256 bytes after a bounce or two.
+        // `arena_bump` then refused the allocation and returned the front of
+        // the pool, so unrelated closures shared one address, and the image
+        // depended on what the buffer happened to contain -- the same scene
+        // producing a different frame on every run.
+        *(GlobalI64)((GlobalPtr)sg + kOffRenderstate) = 16;
+        *(GlobalI64)((GlobalPtr)sg + kOffCi)          = -1;
         fill_globals(sg, scene, p, ray, hit,
                      (VK_GLOBAL const unsigned char*)base);
 
@@ -6655,20 +6701,6 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
             // NEE and MIS sums.
             int ncomp = collect_closure_entries(sg, p, base, pix, ci, wov,
                                                 r.rough, falsesect);
-            // TEMP-DIAG: per-pixel counters in their own buffer, so nothing the
-            // shading pass later adds to the frame buffer can hide them.
-            // Unconditional for the same reason as the block above: a diamond
-            // in this position is not safe to skip on this backend.
-            {
-                VK_GLOBAL int* d = wf_ip(base, p->wf_dbg) + pix * kDbgIntsPerPixel;
-                d[0] += 1;          // how many times this pixel was shaded
-                d[1] = MAT;         // the material this kernel was built for
-                d[2] = (int)ci;     // the closure cursor the shader left
-                d[3] = ncomp;       // entries the flattening produced
-                d[4] = (int)shaderID;
-                d[5] = (int)r.depth;
-                d[6] = wf_icp(base, p->wf_vis_l)[pix];  // light visibility
-            }
             if (ncomp > 0) {
                 all_delta = 1;
                 for (int i = 0; i < ncomp; ++i) {
@@ -6708,11 +6740,28 @@ void wave_shade_body(GlobalPtr base, unsigned pix)
                     }
                 }
             }
+            {
+                VK_GLOBAL int* dd = wf_ip(base, p->wf_dbg)
+                                    + pix * kDbgIntsPerPixel;
+                const Vec3 sp     = load_vec(&sg->P);
+                dd[52]            = (int)(sp.x * 1e4f);
+                dd[53]            = (int)(sp.y * 1e4f);
+                dd[54]            = (int)(sp.z * 1e4f);
+                dd[55] = (int)(*(GlobalI64)((GlobalPtr)sg + kOffRenderstate));
+            }
             // One random triple per bounce, exactly where the CPU takes it
             // (simpleraytracer.cpp:1131-1135): NEE and the BSDF sample both
             // consume it, so it has to be drawn once, before either.
             Vec3 s3 = sampler.get();
             float xsv = s3.x, ysv = s3.y;
+            {
+                // The raw draw, captured where nothing later overwrites it.
+                VK_GLOBAL int* dd = wf_ip(base, p->wf_dbg)
+                                    + pix * kDbgIntsPerPixel;
+                dd[67]            = (int)(s3.x * 1e7f);
+                dd[68]            = (int)(s3.y * 1e7f);
+                dd[69]            = (int)(s3.z * 1e7f);
+            }
 
             // Is the surface we hit one of the light primitives?
             int lid_of_hit = -1;
@@ -7141,7 +7190,12 @@ inline void wave_shade_entry(GlobalPtr base)
     const int pix = wf_icp(base, p->wf_bucket_index)[mat_base + (int)slot];
     if (pix < 0 || (unsigned)pix >= npix)
         return;
-    wave_shade_body<MAT, CS>(base, (unsigned)pix);
+    // The body's stack objects live in this pixel's block of `wf_scratch`, not
+    // in the lane's: a bucket dispatch puts the same pixel on a different lane
+    // every wave, and lane-keyed storage let one pixel's temporaries be read by
+    // another's.
+    GlobalPtr slice = osl_vk_shade_slice(base, (unsigned long long)pix);
+    wave_shade_body<MAT, CS>(base, slice, (unsigned)pix);
 }
 
 //
