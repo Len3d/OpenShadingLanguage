@@ -52,6 +52,13 @@
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar.h>
+#include <llvm/Transforms/Scalar/ADCE.h>
+#include <llvm/Transforms/Scalar/DCE.h>
+#include <llvm/Transforms/Scalar/EarlyCSE.h>
+#include <llvm/Transforms/Scalar/GVN.h>
+#include <llvm/Transforms/Scalar/SROA.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/Mem2Reg.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
 #include <OSL/oslconfig.h>
@@ -521,6 +528,102 @@ instcombine_guarded(llvm::Module& M)
         clone->eraseFromParent();
     }
     return reinstated;
+}
+
+
+// Promote the module's locals out of memory before it is legalised.
+//
+// The IR handed in here is what the OSL backend emits, i.e. the shape of an
+// unoptimised module: one `alloca` per local, every read and write going
+// through it, byte-stride GEPs on the array ones.  Both consumers of that IR
+// treat a local as a place in memory -- `lower_remaining_allocas` hands every
+// static alloca of a kernel entry a slot in `wf_scratch`, and the legaliser
+// rewrites the rest as `OpVariable` in Function storage -- and Function storage
+// on this driver is scratch memory in global memory, not a register.  A BVH
+// traversal written that way does a dependent global load and store per local
+// per node: measured on `render-cornell` at 128x128/aa4, the intersection pass
+// is 85% of the frame's device time (57.7 s of 67.8 s), which is ~15 us per
+// ray -- about two orders of magnitude off what the same source costs once the
+// locals are SSA values.
+//
+// So run the passes that do that promotion, and only those: mem2reg cannot
+// fail silently here (it either promotes an alloca or leaves it), SROA splits
+// the aggregate ones, and the rest clean up what the two leave behind.  No
+// inliner: expanding the whole layer chain into one function is what produced a
+// 1.47M-word module the driver refused to run.
+//
+// Level is a bit set, for bisecting a driver fault back to the pass that caused
+// it (`OSL_VK_OPT`), with 0 meaning "leave the IR exactly as emitted":
+//
+//   1  mem2reg
+//   2  + SROA, early-cse, simplifycfg
+//   4  + instcombine, GVN, DCE, ADCE
+int
+promote_locals_to_ssa(llvm::Module& M, int level, std::string& log)
+{
+    if (level <= 0)
+        return 0;
+    llvm::PassBuilder pb(M.getContext(), nullptr,
+                         llvm::PipelineTuningOptions());
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+    int nbefore = 0;
+    for (auto& BB : M)
+        for (auto& I : BB)
+            ++nbefore;
+
+    std::vector<llvm::Function*> todo;
+    for (auto& F : M)
+        if (!F.isDeclaration() && !F.isMaterializable())
+            todo.push_back(&F);
+
+    for (auto* F : todo) {
+        // Per function, and with the analysis managers cleared: a pass may
+        // change the CFG underneath a cached dominator tree, and this module
+        // is 7 MB of IR, so a stale tree is a diagnostic far from its cause.
+        lam.clear();
+        fam.clear();
+        llvm::FunctionPassManager fpm;
+        fpm.addPass(llvm::PromotePass());
+        if (level & 2) {
+            fpm.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+            fpm.addPass(llvm::EarlyCSEPass(true));
+            fpm.addPass(llvm::SimplifyCFGPass());
+        }
+        if (level & 4) {
+            fpm.addPass(llvm::InstCombinePass());
+            fpm.addPass(llvm::GVNPass());
+            fpm.addPass(llvm::DCEPass());
+            fpm.addPass(llvm::ADCEPass());
+        }
+        // The passes above canonicalise; a second round of instcombine is what
+        // turns the promoted values back into the byte-stride GEP form the
+        // legaliser expects, exactly as the instcombine stage before this one
+        // does for the bodies it is allowed to touch.
+        if (level & 4)
+            fpm.addPass(llvm::InstCombinePass());
+        fpm.run(*F, fam);
+        if (getenv("OSL_VULKAN_LEGALIZE_TRACE")) {
+            int n = 0;
+            for (auto& BB : *F)
+                n += (int)BB.size();
+            log += "  ssa " + std::string(F->getName()) + ": " + std::to_string(n)
+                   + " instrs\n";
+        }
+    }
+    int nafter = 0;
+    for (auto& BB : M)
+        for (auto& I : BB)
+            ++nafter;
+    return nbefore - nafter;
 }
 
 
@@ -1724,6 +1827,30 @@ vulkan_build_render_module(const std::vector<std::string>& group_ir,
                             "body(ies) back from instcombine's UB rewrite\n",
                             ncc, nkeep);
             }
+        }
+
+        // Locals become SSA values here.  Everything below -- the pointer
+        // legalisation and the kernel-scratch lowering -- then works on the
+        // handful of allocas that genuinely need memory, instead of on every
+        // temporary the backend emitted.  See promote_locals_to_ssa.
+        {
+            int level = 1 | 2 | 4;
+            if (const char* v = getenv("OSL_VK_OPT"))
+                level = atoi(v);
+            const auto t0 = std::chrono::steady_clock::now();
+            const int dropped = promote_locals_to_ssa(*render, level, out_log);
+            const double dt  = std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count();
+            if (level > 0)
+                fprintf(stderr,
+                        "[vulkan] ssa: level %d dropped %d of the module's "
+                        "instructions in %.2f s\n",
+                        level, dropped, dt);
+            if (getenv("OSL_VULKAN_LEGALIZE_TRACE") && !out_log.empty())
+                fprintf(stderr, "%s", out_log.c_str());
+            stamp("ssa");
+            stamp_digest("ssa", *render);
         }
 
         // Last step before clspv: no pointer *values* and no pointer

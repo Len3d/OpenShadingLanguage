@@ -7,11 +7,13 @@
 #include "vulkan_types.h"
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/DebugInfo.h>
@@ -3094,6 +3096,104 @@ static bool has_loop_with_side_entry (llvm::Function& F)
 /// to the loop header").  Such a function is lowered to a state machine
 /// instead.  A multi-level `break` is not included: its target is the merge of
 /// the constructs it leaves, which can be shared and is then describable.
+/// Give every cross-level edge its own block.
+///
+/// SPIR-V has no way to say "leave this loop and continue the enclosing one
+/// from its latch": the edge would have to name the enclosing loop's merge as
+/// this loop's merge, and the merge belongs to the construct being left, not to
+/// the one being entered.  The structurizer's answer is a state machine over
+/// the whole function (flatten_to_dispatcher) or, worse, a rewrite that is
+/// valid SPIR-V and computes the wrong result.
+///
+/// The edge itself is easy to express, though: put an empty block on it.  After
+/// `X -> E -> Latch`, X leaves its loop into E, which lives in the enclosing
+/// loop and simply falls through to the latch, so every construct has the one
+/// merge SPIR-V asks for and the function keeps its own shape.
+static int split_cross_level_edges (llvm::Module& M)
+{
+    using namespace llvm;
+    int split = 0;
+    for (Function& F : M) {
+        if (F.isDeclaration() || F.empty())
+            continue;
+        // Collect first, rewrite after: one snapshot of the loop info decides
+        // every edge of a round, and the rewrites below touch nothing but
+        // their own edge.
+        DenseSet<std::pair<BasicBlock*, BasicBlock*>> left;
+        for (int round = 0; round < 16; ++round) {
+            DominatorTree DT(F);
+            LoopInfo LI(DT);
+            SmallVector<std::pair<BasicBlock*, BasicBlock*>, 16> edges;
+            for (Loop* L : LI.getLoopsInPreorder()) {
+                for (BasicBlock* BB : L->blocks()) {
+                    if (!L->contains(BB))
+                        continue;
+                    for (BasicBlock* S : successors(BB)) {
+                        if (L->contains(S))
+                            continue;
+                        for (Loop* Outer = L->getParentLoop(); Outer;
+                             Outer = Outer->getParentLoop()) {
+                            if (!Outer->contains(S))
+                                continue;
+                            SmallVector<BasicBlock*, 4> Latches;
+                            Outer->getLoopLatches(Latches);
+                            for (BasicBlock* Latch : Latches)
+                                if (Latch == S) {
+                                    if (!left.contains({BB, S}))
+                                        edges.push_back({BB, S});
+                                    break;
+                                }
+                        }
+                    }
+                }
+            }
+            if (edges.empty())
+                break;
+
+            for (auto& E2 : edges) {
+                BasicBlock* From = E2.first;
+                BasicBlock* To   = E2.second;
+                Instruction* T   = From->getTerminator();
+                // One block can reach the latch on two different edges (a
+                // switch with two arms that fall through to the same place).
+                // One block on those edges would give the latch's phis two
+                // entries for a single predecessor, which is not valid IR and
+                // has no single value to name, so those edges stay as they are
+                // and the dispatcher remains the fallback for them.
+                unsigned n = 0;
+                for (unsigned i = 0; i < T->getNumSuccessors(); ++i)
+                    if (T->getSuccessor(i) == To)
+                        ++n;
+                if (n != 1) {
+                    left.insert({From, To});
+                    continue;
+                }
+
+                BasicBlock* E
+                    = BasicBlock::Create(F.getContext(), "cross.split", &F, To);
+#if OSL_LLVM_VERSION >= 240
+                UncondBrInst::Create(To, E);
+#else
+                BranchInst::Create(To, E);
+#endif
+                for (unsigned i = 0; i < T->getNumSuccessors(); ++i)
+                    if (T->getSuccessor(i) == To)
+                        T->setSuccessor(i, E);
+                // The edge arrives from E now, and E is its only entry, so
+                // the values the phis expect are the ones defined on the old
+                // edge -- they dominate E because they dominate `From`.
+                for (PHINode& PN : To->phis())
+                    for (unsigned i = 0; i < PN.getNumIncomingValues(); ++i)
+                        if (PN.getIncomingBlock(i) == From)
+                            PN.setIncomingBlock(i, E);
+                ++split;
+            }
+        }
+    }
+    return split;
+}
+
+
 static bool has_cross_level_loop_edge (llvm::Function& F)
 {
     using namespace llvm;
@@ -3227,40 +3327,6 @@ static int flatten_to_dispatcher (llvm::Module& M)
         if (F.isDeclaration() || F.size() < 2)
             continue;
 
-        // Every block will be entered from `dispatch`, so nothing may stay in
-        // SSA: no block dominates another any more.  Only the values that a
-        // *different* block reads have to go through the frame, though -- the
-        // rest are block-local and stay as they are, which is what keeps a
-        // flattened function from quadrupling in size (RegToMem demotes every
-        // single value, and the module no longer compiles at 1.06M words).
-        {
-            std::vector<Instruction*> Cross;
-            for (BasicBlock& BB : F) {
-                for (Instruction& I : BB) {
-                    if (isa<PHINode>(I)) {
-                        Cross.push_back(&I);
-                        continue;
-                    }
-                    if (I.getType()->isVoidTy() || isa<AllocaInst>(I)
-                        || I.isTerminator() || isa<LandingPadInst>(I))
-                        continue;
-                    for (User* U : I.users()) {
-                        auto* UI = dyn_cast<Instruction>(U);
-                        if (UI && UI->getParent() != &BB) {
-                            Cross.push_back(&I);
-                            break;
-                        }
-                    }
-                }
-            }
-            for (Instruction* I : Cross) {
-                if (auto* PN = dyn_cast<PHINode>(I))
-                    llvm::DemotePHIToStack(PN);
-                else
-                    llvm::DemoteRegToStack(*I);
-            }
-        }
-
         bool ok = true;
         for (BasicBlock& BB : F) {
             // Only the shapes below are understood; anything else (invoke,
@@ -3305,14 +3371,105 @@ static int flatten_to_dispatcher (llvm::Module& M)
                 pos = comma + 1;
             }
         }
-        if (!force && !nameHit && !has_irreducible_cycles(F)
-            && !has_loop_exiting_into_loop_header(F)
-            && !has_loop_with_side_entry(F)
-            && !has_cross_level_loop_edge(F)) {
+        // The opposite escape hatch.  A function that keeps its own control
+        // flow is always the better outcome; this list names the ones that the
+        // predicates below reject for a reason that is not worth the dispatcher
+        // -- a hot traversal loop picks up a side entry from one `break` and
+        // then pays a state round-trip on every node visit.
+        //
+        // The default list is the traversal.  Measured on render-cornell at
+        // 128x128 aa4: flattened 60.06 s of `intersect`, kept 1.00 s, same
+        // image bit for bit.  Keeping the CFG is only possible because the
+        // emitter runs StructurizeCFG, so the default list is empty when that
+        // is turned off -- the backend then cannot describe the loop at all.
+        const char*  skip_env = getenv("OSL_VULKAN_LLVM_FLATTEN_SKIP");
+        const char*  scfg_env = getenv("OSL_VULKAN_LLVM_STRUCTURIZE_CFG");
+        const bool   scfg_on  = !scfg_env || atoi(scfg_env) != 0;
+        std::string  skip_list;
+        if (skip_env)
+            skip_list = skip_env;
+        else if (scfg_on)
+            skip_list = "intersect_scene_impl";
+        bool skipHit = false;
+        if (!skip_list.empty()) {
+            const std::string& list = skip_list;
+            const std::string  name = F.getName().str();
+            for (size_t pos = 0; pos <= list.size();) {
+                size_t comma = list.find(',', pos);
+                std::string pat = list.substr(pos, comma == std::string::npos
+                                                       ? std::string::npos
+                                                       : comma - pos);
+                if (!pat.empty() && name.find(pat) != std::string::npos) {
+                    skipHit = true;
+                    break;
+                }
+                if (comma == std::string::npos)
+                    break;
+                pos = comma + 1;
+            }
+        }
+        if (skipHit && !force) {
+            if (getenv("OSL_VULKAN_LLVM_FLATTEN_TRACE"))
+                fprintf(stderr, "[flatten] skip-by-name %s\n",
+                        F.getName().str().c_str());
+            continue;
+        }
+        const bool irreduc   = has_irreducible_cycles(F);
+        const bool exithead  = has_loop_exiting_into_loop_header(F);
+        const bool sideentry = has_loop_with_side_entry(F);
+        const bool crosslevel = has_cross_level_loop_edge(F);
+        if (!force && !nameHit && !irreduc && !exithead && !sideentry
+            && !crosslevel) {
             if (getenv("OSL_VULKAN_LLVM_FLATTEN_TRACE"))
                 fprintf(stderr, "[flatten] keep %s (reducible)\n",
                         F.getName().str().c_str());
             continue;
+        }
+        // Which predicate is responsible matters: it is the difference between
+        // "the structurizer copes" (a side entry it can duplicate) and "it does
+        // not" (an irreducible cycle, which it silently miscompiles).
+        if (getenv("OSL_VULKAN_LLVM_FLATTEN_TRACE"))
+            fprintf(stderr,
+                    "[flatten] why %s: irreducible=%d exit-to-header=%d "
+                    "side-entry=%d cross-level=%d\n",
+                    F.getName().str().c_str(), (int)irreduc, (int)exithead,
+                    (int)sideentry, (int)crosslevel);
+
+        // Every block will be entered from `dispatch`, so nothing may stay in
+        // SSA: no block dominates another any more.  Only the values that a
+        // *different* block reads have to go through the frame, though -- the
+        // rest are block-local and stay as they are, which is what keeps a
+        // flattened function from quadrupling in size (RegToMem demotes every
+        // single value, and the module no longer compiles at 1.06M words).
+        // This runs only for the functions that are actually flattened: a kept
+        // function has a valid CFG and its SSA must survive untouched, or the
+        // driver gets a frame slot and a reload where a phi would do.
+        {
+            std::vector<Instruction*> Cross;
+            for (BasicBlock& BB : F) {
+                for (Instruction& I : BB) {
+                    if (isa<PHINode>(I)) {
+                        Cross.push_back(&I);
+                        continue;
+                    }
+                    if (I.getType()->isVoidTy() || isa<AllocaInst>(I)
+                        || I.isTerminator() || isa<LandingPadInst>(I))
+                        continue;
+                    for (User* U : I.users()) {
+                        auto* UI = dyn_cast<Instruction>(U);
+                        if (UI && UI->getParent() != &BB) {
+                            Cross.push_back(&I);
+                            break;
+                        }
+                    }
+                }
+            }
+            for (Instruction* I : Cross) {
+                if (auto* PN = dyn_cast<PHINode>(I))
+                    llvm::DemotePHIToStack(PN);
+                else
+                    llvm::DemoteRegToStack(*I);
+            }
         }
 
         LLVMContext& C = F.getContext();
@@ -3603,7 +3760,7 @@ static void apply_llvm_vulkan_shape (llvm::Module& M, const char* when,
     int kernels = 0, gids = 0, unused = 0, spvgep = 0, internal = 0, folded = 0,
         pools = 0, memsets = 0, memcpys = 0, ptrcasts = 0, scalargeps = 0,
         foldgeps = 0, dyncpys = 0, flat = 0, chains = 0, marked = 0,
-        agggeps = 0, aggeskip = 0, lowered = 0;
+        agggeps = 0, aggeskip = 0, lowered = 0, xsplit = 0;
     if (device_abi) {
         memsets  = lower_constant_memsets(M);
         memcpys  = lower_constant_memcpys(M);
@@ -3632,6 +3789,19 @@ static void apply_llvm_vulkan_shape (llvm::Module& M, const char* when,
         // GEPs over aggregate types; the Intel driver aborts on an access chain
         // over one, so they are folded into byte GEPs last.
         agggeps  = scalarize_aggregate_geps(M, aggeskip);
+        // Before the dispatcher decides anything: a loop edge into an enclosing
+        // loop's latch is what makes the function unshapeable, and it is one
+        // empty block away from being shapeable.
+        //
+        // Off by default.  It does what it says -- the shading body stops
+        // being a state machine and keeps its own loops, which is 3.4x faster
+        // -- but a body compiled that way still reads state it never wrote on
+        // some waves: the first bounce of the first pixel comes back with a
+        // bsdf pdf that differs by exactly 2x between two identical runs, and a
+        // 32x32 frame hangs the device.  Until that state has an owner, the
+        // default stays on the dispatcher, which is exact.
+        if (env_flag("OSL_VULKAN_LLVM_SPLIT_CROSS"))
+            xsplit = split_cross_level_edges(M);
         if (!env_flag("OSL_VULKAN_LLVM_NO_FLATTEN_CFG")
             && (llvm_spirv_shape_enabled()
                 || env_flag("OSL_VULKAN_LLVM_FLATTEN_CFG")))
@@ -3660,11 +3830,11 @@ static void apply_llvm_vulkan_shape (llvm::Module& M, const char* when,
                 "internalized=%d memsets=%d memcpys=%d dyn-memcpys=%d "
                 "ptrcasts=%d scalar-geps=%d "
                 "folded-geps=%d chains=%d agg-geps=%d agg-skipped=%d "
-                "flattened=%d marked=%d stack-objects=%d\n",
+                "flattened=%d marked=%d cross-split=%d stack-objects=%d\n",
                 when, inb, gep, ini, libm, spvgep, folded, pools, kernels, gids,
                 unused, internal, memsets, memcpys, dyncpys, ptrcasts,
                 scalargeps, foldgeps, chains, agggeps, aggeskip, flat, marked,
-                lowered);
+                xsplit, lowered);
 }
 
 

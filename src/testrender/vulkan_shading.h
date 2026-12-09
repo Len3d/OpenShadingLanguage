@@ -122,6 +122,22 @@ public:
 
     bool ready() const;
 
+    /// GPU-side timestamps, for attributing a frame to the passes inside it.
+    /// Everything here is a no-op unless OSL_VK_TIMING is set and the queue
+    /// family reports a usable timestamp, so it costs nothing when off.
+    bool timestamps_enabled() const;
+
+    /// Close the timing region that is currently open and charge it to `tag`.
+    /// Call it right after the pass whose cost is wanted -- the pair
+    /// (previous mark, this mark) is what gets attributed, on the device's
+    /// clock, with a timestamp written at BOTTOM_OF_PIPE so the pass before it
+    /// has actually finished.
+    bool record_timestamp(const char* tag, std::string& err);
+
+    /// Print the per-tag totals accumulated since the last call (milliseconds,
+    /// share of the total, and the number of regions) and reset them.
+    void report_timestamps(const char* title);
+
     /// Device description, for the render banner.
     const std::string& device_name() const;
 

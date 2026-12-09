@@ -2670,6 +2670,10 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
     // statistics inside one thread).  The wavefront passes do not implement
     // them, so the field stays 0 and the reporting block below is skipped.
     fp.pad_light = 0;
+    // Traversal-stack placement, see `PrivStack` in vulkan_render.cpp: the
+    // private array is the same traversal with the stack in the invocation's own
+    // storage instead of a per-pixel block of the buffer.
+    fp.pad0 = getenv("OSL_VK_PRIV_STACK") ? 1 : 0;
     if (!m_vk->upload(kFrameParamsOffset, &fp, sizeof(fp), err)) {
         errhandler().errorfmt("[vulkan] FrameParams upload failed: {}", err);
         return false;
@@ -2879,7 +2883,13 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                 return false;
             }
         }
-        if (!m_vk->dispatch(m_vk_gen, groups, err)) {
+        // Same batch as dispatch() would build, but with a timestamp after the
+        // kernel: ray generation is one dispatch per sample and would otherwise
+        // be invisible in the per-pass breakdown.
+        if (!m_vk->begin_batch(err)
+            || !m_vk->record_dispatch(m_vk_gen, groups, err)
+            || !m_vk->record_timestamp("gen", err)
+            || !m_vk->end_batch(err)) {
             errhandler().errorfmt(
                 "[vulkan] sample {}: ray generation failed: {}", s, err);
             return false;
@@ -3160,6 +3170,21 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
             }
             if (split_waves && !flush("intersect"))
                 return false;
+            // Timestamps (OSL_VK_TIMING) close the region a pass opened, so the
+            // name sits on the pass that just finished.  With
+            // OSL_VK_TIMING_BOUNCE the name carries the bounce, which is what
+            // separates "cost per invocation" from "cost per live path": the
+            // first bounce is fully coherent and the last one is not.
+            char isect_tag[32] = "intersect";
+            if (m_vk->timestamps_enabled()
+                && getenv("OSL_VK_TIMING_BOUNCE"))
+                snprintf(isect_tag, sizeof(isect_tag), "isect_b%d", b);
+            if (!m_vk->record_timestamp(isect_tag, err)) {
+                errhandler().errorfmt(
+                    "[vulkan] sample {} bounce {}: timestamp failed: {}", s, b,
+                    err);
+                return false;
+            }
             // Material compaction, one invocation per pixel
             // (osl_vk_wave_compact): the atomic cursor per material is what the
             // host's bin loop used to increment.
@@ -3172,6 +3197,12 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
             }
             if (split_waves && !flush("compact"))
                 return false;
+            if (!m_vk->record_timestamp("compact", err)) {
+                errhandler().errorfmt(
+                    "[vulkan] sample {} bounce {}: timestamp failed: {}", s, b,
+                    err);
+                return false;
+            }
             // Close the buckets, one invocation per material
             // (osl_vk_wave_bucket_tail): sentinel tails, the group counts
             // vkCmdDispatchIndirect reads, and the cursor reset for the next
@@ -3185,6 +3216,12 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
             }
             if (split_waves && !flush("bucket_tail"))
                 return false;
+            if (!m_vk->record_timestamp("bucket_tail", err)) {
+                errhandler().errorfmt(
+                    "[vulkan] sample {} bounce {}: timestamp failed: {}", s, b,
+                    err);
+                return false;
+            }
             for (int m = 0; m < nm; ++m) {
                 if (!m_vk->record_dispatch_indirect(
                         m_vk_shade[m], wf_dispatch_args + (size_t)m * argstep,
@@ -3206,6 +3243,14 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                         "[vulkan] sample {} bounce {}: shade {} barrier "
                         "failed: {}",
                         s, b, m, err);
+                    return false;
+                }
+                char tstag[32];
+                snprintf(tstag, sizeof(tstag), "shade_%d", m);
+                if (!m_vk->record_timestamp(tstag, err)) {
+                    errhandler().errorfmt(
+                        "[vulkan] sample {} bounce {}: timestamp failed: {}", s,
+                        b, err);
                     return false;
                 }
                 if (split_waves) {
@@ -3617,6 +3662,10 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
             m_vk->submissions() - submits0, frame_samples, bounces,
             (double)(m_vk->submissions() - submits0)
                 / (double)std::max(1, frame_samples * (bounces + 1)));
+
+    // Per-pass GPU breakdown for the frame just rendered (no-op unless
+    // OSL_VK_TIMING is set): the last word on where the device time went.
+    m_vk->report_timestamps("frame");
 
     if (fp.pad_light) {
         // Mode 2: per-material radiance, written with the material in alpha.

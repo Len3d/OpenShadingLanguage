@@ -469,6 +469,9 @@ struct SceneView {
     /// (a malformed node index, an out-of-range primitive, a full stack).  Each
     /// one turns the ray into a miss, so a nonzero count is a wrong image.
     VK_GLOBAL int* guard;
+    /// Nonzero: this ray traverses with its stack in a private array instead of
+    /// the per-pixel block of `wf_stack`.  See `PrivStack`.
+    int priv_stack;
 };
 
 // --- helpers for the sheared watertight traversal (bvh.cpp:220-262) ---------
@@ -539,6 +542,29 @@ inline void stack_dist_set(GlobalPtr st, int i, float dist)
     *(VK_GLOBAL float*)(st + (unsigned long long)i * 8ULL + 4ULL) = dist;
 }
 
+
+/// The same stack, in the invocation's own storage instead of the buffer.
+///
+/// `wf_stack` costs three cache lines per access: the block is 512 B per (pixel,
+/// slot), so the eight lanes of one wave touch eight unrelated lines for what is
+/// a 4-byte read.  A private array is one contiguous run per lane, and the index
+/// is an ordinary `OpAccessChain` on Function storage -- no pointer arithmetic
+/// into another address space, which is the construct the driver rejects (see
+/// `stack_node` above).  Two arrays rather than an array of `{int, float}`, so
+/// each stays naturally aligned and a debugger can read either on its own.
+struct PrivStack {
+    int node[kTraversalStackDepth];
+    float dist[kTraversalStackDepth];
+};
+
+inline int stack_node(const PrivStack& st, int i) { return st.node[i]; }
+inline float stack_dist(const PrivStack& st, int i) { return st.dist[i]; }
+inline void stack_node_set(PrivStack& st, int i, int node) { st.node[i] = node; }
+inline void stack_dist_set(PrivStack& st, int i, float dist)
+{
+    st.dist[i] = dist;
+}
+
 // Two-speed intersect: `skip_b` is the light primitive a shadow ray is aimed
 // at, so the shadow test has to ignore it as well as the surface it left (this
 // is what Scene::intersect(r, tmax, skipID1, skipID2) does on the CPU).
@@ -548,8 +574,9 @@ inline void stack_dist_set(GlobalPtr st, int i, float dist)
 // (kz/kx/ky + shearDir), same watertight U/V/W test and the same
 // xorf(T,mask) sign trick, and the same skipID1/skipID2 semantics -- so a ray
 // reports the very triangle the CPU would report.
-inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
-                           int skip_id, int skip_id_b = -1)
+template <class StackT>
+inline Hit intersect_scene_impl(const SceneView& s, const Ray& r, float tmax,
+                                int skip_id, int skip_id_b, StackT& stack)
 {
     Hit h;
     h.t  = inf();
@@ -588,9 +615,8 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
         return h;
     }
 
-    // The traversal stack lives in the storage buffer, not in a local array --
-    // see the comment on the accessors above.
-    GlobalPtr stack = s.stack;
+    // The traversal stack arrives by reference: the caller decides whether it
+    // is the per-pixel block of the storage buffer or a private array.
 
     const Vec3 org = r.origin;
     const Vec3 dir = r.direction;
@@ -729,6 +755,22 @@ inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
     (void)s.normals;
     (void)s.tri_n;
     return h;
+}
+
+
+/// Both stack flavours from one body.  The branch is on a uniform value, so the
+/// two sides cost a compare and the driver can still specialise each call site;
+/// `OSL_VK_PRIV_STACK` picks one at run time, which is what makes the two
+/// measurable from a single binary.
+inline Hit intersect_scene(const SceneView& s, const Ray& r, float tmax,
+                           int skip_id, int skip_id_b = -1)
+{
+    if (s.priv_stack) {
+        PrivStack st;
+        return intersect_scene_impl(s, r, tmax, skip_id, skip_id_b, st);
+    }
+    GlobalPtr gst = s.stack;
+    return intersect_scene_impl(s, r, tmax, skip_id, skip_id_b, gst);
 }
 
 
@@ -6183,6 +6225,7 @@ wave_hit_load(VK_GLOBAL const FrameParams* p, GlobalPtr base,
     scene.bvh_idx       = (VK_GLOBAL const unsigned*)(base                        \
                                 + p->bvh_index_offset);                       \
     scene.num_bvh_nodes = p->num_bvh_nodes;                                   \
+    scene.priv_stack    = p->pad0;                                            \
     scene.stack         = (base + p->wf_stack)                                \
                   + (idx) * (unsigned long long)kTraversalStackStride;
 

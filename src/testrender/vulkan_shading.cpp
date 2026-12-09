@@ -58,10 +58,25 @@ VulkanShading::shade(int, void*, size_t, std::string& err)
     err = "testrender was built without a Vulkan SDK";
     return false;
 }
+bool
+VulkanShading::timestamps_enabled() const
+{
+    return false;
+}
+bool
+VulkanShading::record_timestamp(const char*, std::string&)
+{
+    return true;
+}
+void
+VulkanShading::report_timestamps(const char*)
+{
+}
 
 #else
 
 #    include <atomic>
+#    include <algorithm>
 #    include <chrono>
 #    include <cstdio>
 #    include <cstdlib>
@@ -299,6 +314,32 @@ struct VulkanShading::Impl {
     bool batching         = false;
     unsigned long submits = 0;
 
+    // ---- GPU timestamps -----------------------------------------------------
+    //
+    // One query pool, reset at the top of every batch and read back right after
+    // the fence, so the marks of a batch always describe that batch.  The delta
+    // between two consecutive marks is charged to the tag of the *later* one:
+    // record_timestamp() is called after the pass it measures, so "intersect"
+    // closes the region that began at the previous mark.
+    VkQueryPool qpool    = VK_NULL_HANDLE;
+    static const int kMaxTimestamps = 4096;
+    int ts_count                    = 0;
+    std::vector<std::string> ts_tags;
+    std::vector<std::pair<std::string, double>> ts_totals;
+    double ts_period_ns = 0.0;
+    uint32_t ts_bits    = 0;
+    bool ts_on          = false;
+
+    void ts_add(const std::string& tag, double ns)
+    {
+        for (auto& t : ts_totals)
+            if (t.first == tag) {
+                t.second += ns;
+                return;
+            }
+        ts_totals.emplace_back(tag, ns);
+    }
+
     ~Impl() { destroy(); }
 
     /// Read the cache file, if any, into `blob`.  A missing or unreadable file
@@ -384,6 +425,8 @@ struct VulkanShading::Impl {
                 vkDestroyShaderModule(device, p.module, nullptr);
         }
         pipelines.clear();
+        if (qpool != VK_NULL_HANDLE)
+            vkDestroyQueryPool(device, qpool, nullptr);
         save_cache();
         if (cache != VK_NULL_HANDLE)
             vkDestroyPipelineCache(device, cache, nullptr);
@@ -465,6 +508,9 @@ VulkanShading::init(std::string& err)
                 && (fams[f].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
                 I.phys         = d;
                 I.queue_family = f;
+                // 0 means this family cannot write timestamps at all; the
+                // timing path then stays off instead of failing.
+                I.ts_bits = fams[f].timestampValidBits;
                 break;
             }
         }
@@ -854,6 +900,36 @@ VulkanShading::init(std::string& err)
     }
 
     I.inited = true;
+
+    // GPU timestamps.  Off by default: the pool plus the per-batch reset and
+    // readback cost a driver round trip per batch, which is measurable when
+    // the batches are as small as one wave.
+    I.ts_period_ns = (double)props.limits.timestampPeriod;
+    I.ts_on        = getenv("OSL_VK_TIMING") != nullptr && I.ts_bits > 0
+              && I.ts_period_ns > 0.0;
+    if (I.ts_on) {
+        VkQueryPoolCreateInfo qpci {};
+        qpci.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+        qpci.queryCount = (uint32_t)Impl::kMaxTimestamps;
+        if (vkCreateQueryPool(I.device, &qpci, nullptr, &I.qpool)
+            != VK_SUCCESS) {
+            I.ts_on = false;
+            fprintf(stderr,
+                    "[vulkan] timestamps: vkCreateQueryPool failed, disabled\n");
+        } else {
+            fprintf(stderr,
+                    "[vulkan] timestamps: on, queue family %u, %u valid bits, "
+                    "period %.3f ns\n",
+                    (unsigned)I.queue_family, (unsigned)I.ts_bits,
+                    I.ts_period_ns);
+        }
+    } else if (getenv("OSL_VK_TIMING")) {
+        fprintf(stderr,
+                "[vulkan] timestamps: requested but unsupported (valid bits "
+                "%u, period %.3f)\n",
+                (unsigned)I.ts_bits, I.ts_period_ns);
+    }
     return true;
 }
 
@@ -1124,6 +1200,52 @@ VulkanShading::begin_batch(std::string& err)
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_TRY(vkBeginCommandBuffer(I.cmdbuf, &cbbi), err);
     I.batching = true;
+    if (I.ts_on) {
+        // The marks of a batch describe that batch: reset here, before the
+        // first write, and read back in end_batch().
+        vkCmdResetQueryPool(I.cmdbuf, I.qpool, 0,
+                            (uint32_t)Impl::kMaxTimestamps);
+        I.ts_count = 0;
+        I.ts_tags.clear();
+        // Opening mark: whatever the first record_timestamp() closes is
+        // charged to that tag, so the command recording before the first
+        // dispatch is not lost either.
+        vkCmdWriteTimestamp(I.cmdbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            I.qpool, (uint32_t)I.ts_count);
+        I.ts_tags.emplace_back("<<batch>>");
+        ++I.ts_count;
+    }
+    return true;
+}
+
+
+bool
+VulkanShading::timestamps_enabled() const
+{
+    return m_impl && m_impl->ts_on;
+}
+
+
+bool
+VulkanShading::record_timestamp(const char* tag, std::string& err)
+{
+    Impl& I = *m_impl;
+    if (!I.ts_on)
+        return true;
+    if (!I.batching) {
+        err = "record_timestamp() outside a batch";
+        return false;
+    }
+    if (I.ts_count >= Impl::kMaxTimestamps) {
+        err = "record_timestamp(): query pool exhausted in this batch";
+        return false;
+    }
+    // BOTTOM_OF_PIPE: the timestamp lands once everything recorded before it,
+    // including the pass being measured, has finished executing.
+    vkCmdWriteTimestamp(I.cmdbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, I.qpool,
+                        (uint32_t)I.ts_count);
+    I.ts_tags.emplace_back(tag ? tag : "?");
+    ++I.ts_count;
     return true;
 }
 
@@ -1235,7 +1357,51 @@ VulkanShading::end_batch(std::string& err)
     VK_TRY(vkQueueSubmit(I.queue, 1, &si, I.fence), err);
     ++I.submits;
     VK_TRY(vkWaitForFences(I.device, 1, &I.fence, VK_TRUE, UINT64_MAX), err);
+
+    // Read the marks back now: the fence guarantees they are all resolved, and
+    // doing it here keeps the pool free for the next batch's reset.
+    if (I.ts_on && I.ts_count >= 2) {
+        std::vector<uint64_t> ts((size_t)I.ts_count, 0);
+        VkResult qr = vkGetQueryPoolResults(
+            I.device, I.qpool, 0, (uint32_t)I.ts_count,
+            ts.size() * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT);
+        if (qr == VK_SUCCESS) {
+            for (int i = 1; i < I.ts_count; ++i)
+                I.ts_add(I.ts_tags[(size_t)i],
+                         (double)(ts[(size_t)i] - ts[(size_t)i - 1])
+                             * I.ts_period_ns);
+        }
+    }
+    I.ts_tags.clear();
+    I.ts_count = 0;
     return true;
+}
+
+
+void
+VulkanShading::report_timestamps(const char* title)
+{
+    Impl& I = *m_impl;
+    if (!I.ts_on || I.ts_totals.empty())
+        return;
+    double total = 0.0;
+    for (const auto& t : I.ts_totals)
+        total += t.second;
+    auto rows = I.ts_totals;
+    std::sort(rows.begin(), rows.end(),
+              [](const std::pair<std::string, double>& a,
+                 const std::pair<std::string, double>& b) {
+                  return a.second > b.second;
+              });
+    fprintf(stderr, "[vulkan] timings, %s (GPU, %.2f ms accounted)\n",
+            title ? title : "", total / 1e6);
+    for (const auto& r : rows)
+        fprintf(stderr, "[vulkan]   %-14s %9.2f ms  %5.1f%%\n",
+                r.first.c_str(), r.second / 1e6,
+                total > 0.0 ? 100.0 * r.second / total : 0.0);
+    // Reset, so the next report covers the next frame and not the whole run.
+    I.ts_totals.clear();
 }
 
 

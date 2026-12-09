@@ -29,6 +29,8 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/Scalar/StructurizeCFG.h>
 #include <llvm/Transforms/Utils/LowerSwitch.h>
+#include <llvm/Transforms/Utils/LoopSimplify.h>
+#include <llvm/Transforms/Utils/UnifyLoopExits.h>
 
 #include <OSL/oslconfig.h>
 
@@ -1471,13 +1473,16 @@ vulkan_compile_ir_via_llvm (const std::string& ir_text,
         }
     }
 
-    // The SPIR-V structurizer only merges a branch when the CFG around it is
-    // already in the shape it expects, and silently leaves the rest bare, which
-    // Vulkan rejects ("Selection must be structured").  StructurizeCFG turns every
-    // function into single-entry/single-exit region trees, which is exactly the
-    // invariant the backend wants; it costs performance (branches become selects)
-    // and is meant for bring-up only.
-    if (getenv("OSL_VULKAN_LLVM_STRUCTURIZE_CFG")) {
+    // A SPIR-V loop has exactly one merge block, so every edge that leaves a
+    // loop has to come out of the same place.  OSL lowers a shader body as
+    // nested state machines whose arms jump straight into an enclosing loop's
+    // latch; StructurizeCFG cannot invent a single exit for that, and what it
+    // does instead is either nothing (the backend then crashes on the
+    // unstructured CFG) or control flow that never leaves the loop.  UnifyLoopExits
+    // redirects every exiting edge to one dedicated block that switches on the
+    // exit reason, which is the shape SPIR-V asks for, and it costs one branch
+    // per loop exit rather than a state round-trip per block.
+    if (!getenv("OSL_VULKAN_LLVM_NO_UNIFY_EXITS")) {
         llvm::PassBuilder PB(M->getContext(), TM.get());
         llvm::LoopAnalysisManager LAM;
         llvm::FunctionAnalysisManager FAM;
@@ -1491,9 +1496,104 @@ vulkan_compile_ir_via_llvm (const std::string& ir_text,
         for (llvm::Function& F : *M) {
             if (F.isDeclaration())
                 continue;
+            // UnifyLoopExits only accepts a loop in LoopSimplify form.
+            llvm::LoopSimplifyPass ls_pass;
+            ls_pass.run(F, FAM);
+            llvm::UnifyLoopExitsPass ule_pass;
+            ule_pass.run(F, FAM);
+        }
+    }
+
+    // The SPIR-V structurizer only merges a branch when the CFG around it is
+    // already in the shape it expects, and silently leaves the rest bare, which
+    // Vulkan rejects ("Selection must be structured").  StructurizeCFG turns every
+    // function into single-entry/single-exit region trees, which is exactly the
+    // invariant the backend wants.
+    //
+    // It is on by default because it is what lets a function keep its own
+    // control flow: without it the only alternative is flatten_to_dispatcher(),
+    // and a dispatcher on the traversal costs 60x (measured on render-cornell).
+    // `OSL_VULKAN_LLVM_STRUCTURIZE_CFG=0` turns it back off.
+    const char* scfg_env = getenv("OSL_VULKAN_LLVM_STRUCTURIZE_CFG");
+    if (!scfg_env || atoi(scfg_env) != 0) {
+        llvm::PassBuilder PB(M->getContext(), TM.get());
+        llvm::LoopAnalysisManager LAM;
+        llvm::FunctionAnalysisManager FAM;
+        llvm::CGSCCAnalysisManager CGAM;
+        llvm::ModuleAnalysisManager MAM;
+        PB.registerModuleAnalyses(MAM);
+        PB.registerCGSCCAnalyses(CGAM);
+        PB.registerFunctionAnalyses(FAM);
+        PB.registerLoopAnalyses(LAM);
+        PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+        // A function whose constructs the legalizer described itself must not be
+        // re-structured: the pass rewrites exactly the merges it was given, and
+        // on a nested state machine its output is valid SPIR-V that computes the
+        // wrong thing (a kept shader body renders 1 ULP off and then stops
+        // making progress on some pixels).  `OSL_VULKAN_LLVM_NO_STRUCTURIZE_MATCH`
+        // names those functions by substring, comma separated.
+        std::string no_struct;
+        if (const char* l = getenv("OSL_VULKAN_LLVM_NO_STRUCTURIZE_MATCH"))
+            no_struct = l;
+        for (llvm::Function& F : *M) {
+            if (F.isDeclaration())
+                continue;
+            if (!no_struct.empty()) {
+                const std::string name = F.getName().str();
+                bool hit = false;
+                for (size_t pos = 0; pos <= no_struct.size();) {
+                    size_t comma = no_struct.find(',', pos);
+                    std::string pat = no_struct.substr(
+                        pos, comma == std::string::npos ? std::string::npos
+                                                        : comma - pos);
+                    if (!pat.empty() && name.find(pat) != std::string::npos) {
+                        hit = true;
+                        break;
+                    }
+                    if (comma == std::string::npos)
+                        break;
+                    pos = comma + 1;
+                }
+                if (hit) {
+                    if (getenv("OSL_VULKAN_LLVM_SPIRV_TRACE"))
+                        fprintf(stderr, "[vulkan-llvm] keep own structure: %s\n",
+                                name.c_str());
+                    continue;
+                }
+            }
             llvm::StructurizeCFGPass scfg_pass;
             scfg_pass.run(F, FAM);
         }
+    }
+
+    // StructurizeCFG splits edges and invents phi nodes to join them, and the
+    // incoming value it gives an edge it just created is `undef` -- the very
+    // thing define_undef_operands() cleaned up before this pass ran.  A phi that
+    // feeds a loop's exit test then reads whatever the register happened to
+    // hold, which is how a kept shader body renders almost correctly and then
+    // loops forever on the one pixel where the test came out wrong.
+    // OSL_VULKAN_LLVM_KEEP_POST_UNDEF=1 turns this off to bisect it.
+    if (!getenv("OSL_VULKAN_LLVM_KEEP_POST_UNDEF")) {
+        size_t replaced = 0;
+        for (llvm::Function& F : *M)
+            for (llvm::BasicBlock& BB : F)
+                for (llvm::Instruction& I : BB)
+                    for (llvm::Use& U : I.operands()) {
+                        llvm::Value* V = U.get();
+                        if (!llvm::isa<llvm::UndefValue>(V)
+                            && !llvm::isa<llvm::PoisonValue>(V))
+                            continue;
+                        llvm::Type* T = V->getType();
+                        if (!T->isVoidTy() && T->isSized()) {
+                            U.set(llvm::Constant::getNullValue(T));
+                            ++replaced;
+                        }
+                    }
+        if (replaced && getenv("OSL_VULKAN_LLVM_SPIRV_TRACE"))
+            fprintf(stderr,
+                    "[vulkan-llvm] defined %zu undef/poison operand(s) after "
+                    "structuring\n",
+                    replaced);
     }
 
     llvm::SmallString<16384> bytes;
