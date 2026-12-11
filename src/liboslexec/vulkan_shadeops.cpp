@@ -116,6 +116,15 @@ static const unsigned long long kOffRenderstate = 216ull;
 static const unsigned long long kOffCi          = 288ull;
 static const unsigned long long kOffPool        = 320ull;
 
+/// Bytes at the front of the closure pool that the allocator never hands out.
+///
+/// The kernel parks two facts there that the runtime cannot derive from `sg`
+/// alone (`vulkan_render.cpp`, the shading prologue): this block's absolute
+/// offset in the storage buffer, and the texture-table offset.  `osl_texture`
+/// reads the first of those to find the buffer base, so an allocation that
+/// overwrote it would point every later texture call at an arbitrary address.
+static const unsigned long long kArenaHeaderBytes = 16ull;
+
 /// Where the runtime publishes the offset of the component it just allocated.
 ///
 /// This is NOT the shader's `Ci` (kOffCi above).  The shader writes `Ci` itself
@@ -164,12 +173,25 @@ inline GlobalPtr arena_bump(GlobalPtr sg, long long size, long long* off_out)
     // of the pool keeps the damage inside this invocation, which makes the frame
     // wrong but reproducible; the host reports `arena_over` so the pool gets
     // sized from data rather than from hope.
-    if (end > (long long)kArenaCapacity) {
+    // `off > end` catches a cursor that arrived here malformed (a truncated or
+    // stale value: `arena_cursor` reads it back out of the block, and the frame
+    // buffer is not clean on the first bounce), which would otherwise pass the
+    // bound test and hand back a pointer *before* the pool -- in this block's
+    // `ShaderGlobals`, or in the previous pixel's.
+    if (end > (long long)kArenaCapacity || off < (long long)kArenaHeaderBytes
+        || end < off) {
         *(GlobalIntPtr)((GlobalPtr)sg + kArenaOverOffset)
             = *(GlobalIntPtr)((GlobalPtr)sg + kArenaOverOffset) + 1;
         if (off_out)
-            *off_out = 0;
-        return (GlobalPtr)sg + kOffPool;
+            *off_out = (long long)kArenaHeaderBytes;
+        // Hand back the first *allocatable* slot, not the front of the pool:
+        // the pool's first `kArenaHeaderBytes` are the header the kernel parks
+        // (this block's absolute buffer offset and the texture-table offset),
+        // and `osl_texture` derives the whole texture base from it.  Writing a
+        // refused closure there corrupts that header, and the next texture call
+        // then forms a pointer outside the storage buffer -- a lost device, not
+        // just a wrong pixel.
+        return (GlobalPtr)sg + kOffPool + kArenaHeaderBytes;
     }
     GlobalPtr p = (GlobalPtr)sg + kOffPool + off;
     if (off_out)
@@ -1775,9 +1797,70 @@ typedef VK_GLOBAL const TexSlot* GlobalTexSlotCPtr;
 
 static_assert(sizeof(TexSlot) == 40, "TexSlot must stay 40 bytes");
 
+/// Upper bound on the decoded-texel area.  The frame buffer is sized from the
+/// scene, so this does not describe it: it only has to be far larger than any
+/// real mip chain and far smaller than an address, so that a slot whose
+/// `offset` was never written is rejected instead of turned into a pointer past
+/// the end of the buffer.
+const long long kTexDataBytesMax = 512ll << 20;
+
+/// Number of levels a `w`x`h` chain can have, i.e. the point at which both
+/// dimensions have been halved down to one.
+static int
+tex_chain_levels(int w, int h)
+{
+    int n = 1;
+    while ((w > 1 || h > 1) && n < 32) {
+        w = w > 1 ? w >> 1 : 1;
+        h = h > 1 ? h >> 1 : 1;
+        ++n;
+    }
+    return n;
+}
+
+/// Address of level `lv` of a chain stored at `data_off` bytes into the buffer,
+/// or null when that level is not part of the chain.
+///
+/// The level a lookup lands on is chosen from the derivatives, and the chain
+/// length comes from the host-written slot, so this is the one place where a
+/// mismatch between the two would otherwise form an address outside the decoded
+/// texels: on the device that is not a wrong pixel, it is a lost device.  A
+/// caller that gets null falls back to level 0, which is always present.
+static GlobalFloatCPtr
+tex_level_ptr(GlobalCPtr block, long long data_off, int w, int h, int tch,
+              int nlv, int lv, int* lw_out, int* lh_out)
+{
+    if (lv < 0 || lv >= nlv || tch < 1 || tch > 4)
+        return 0;
+    long long rel = 0;
+    int lw = w, lh = h;
+    for (int k = 0; k < lv; ++k) {
+        rel += (long long)lw * (long long)lh * (long long)tch * 4ll;
+        lw = lw > 1 ? lw >> 1 : 1;
+        lh = lh > 1 ? lh >> 1 : 1;
+    }
+    *lw_out = lw;
+    *lh_out = lh;
+    if (data_off < 0 || data_off + rel >= kTexDataBytesMax)
+        return 0;
+    return (GlobalFloatCPtr)(block + data_off + rel);
+}
+
 static int
 floori(float v)
 {
+    // Saturate before converting.  A tap coordinate is `s + pos * major`, and
+    // `major` is capped at 1000 texels, so a grazing footprint legitimately
+    // asks for a coordinate far outside the image -- but never for one outside
+    // the range an int can hold, and a float-to-int conversion out of range is
+    // undefined: on the device it comes back as the integer's sign bit, and
+    // `x0 + 1` on top of that is what the tap code then indexes with.
+    if (!(v == v))
+        return 0;  // NaN
+    if (v <= -1.0e7f)
+        return -10000000;
+    if (v >= 1.0e7f)
+        return 10000000;
     int i = (int)v;
     return (v < (float)i) ? i - 1 : i;
 }
@@ -1971,6 +2054,13 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
     for (int i = 0; i < nchannels; ++i)
         out[i] = 0.0f;
 
+    // An empty filename hashes to zero and no slot can carry that hash.  The
+    // scan below would reach the same answer, but a shader whose texture
+    // parameter was left at its default bails out without reading the table at
+    // all.
+    if (namehash == 0)
+        return 0;
+
     // The texture table and the mip pixels are addressed from the *start of the
     // storage buffer*, not from this invocation's ShadeBlock: in the whole-frame
     // kernel every pixel has its own block far past the texture area, so using
@@ -1980,6 +2070,14 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
     // offset in the first 8 bytes of the closure pool for exactly this.
     const GlobalCPtr sg_c   = (const GlobalCPtr)sg;
     const long long sg_abs  = *(GlobalI64CPtr)(sg_c + kOffPool);
+    // `sg_abs` is the block's own offset and has to be a sane one: a refused
+    // allocation used to land on the pool header (see arena_bump), and anything
+    // else that clobbers it turns `sg - sg_abs` into a pointer outside the
+    // storage buffer, which the driver answers with a lost device rather than
+    // with a wrong pixel.  One buffer is at most a few gigabytes, so a value
+    // outside that range means "do not trust the header": sample black.
+    if (sg_abs <= 0 || sg_abs >= (1ll << 34))
+        return 0;
     const GlobalCPtr block  = sg_c - sg_abs;
     // Where the texture table starts comes from FrameParams (`tex_table_offset`),
     // not from a constant: the table sits after FrameParams, whose three
@@ -1989,8 +2087,9 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
     const VK_GLOBAL FrameParams* fp_tex
         = (const VK_GLOBAL FrameParams*)block;
     const long long tex_tab = fp_tex->tex_table_offset > 0
-                                  ? fp_tex->tex_table_offset
-                                  : (long long)kTexTableOffset;
+                                  && fp_tex->tex_table_offset < (1ll << 34)
+                              ? fp_tex->tex_table_offset
+                              : (long long)kTexTableOffset;
     GlobalTexSlotCPtr tab = (GlobalTexSlotCPtr)(block + tex_tab);
     int slot           = -1;
     for (int i = 0; i < kMaxTextures; ++i) {
@@ -2006,7 +2105,17 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
     (void)derivs;
     const int w      = tab[slot].width;
     const int h      = tab[slot].height;
-    const int nlv    = tab[slot].nlevels > 0 ? tab[slot].nlevels : 1;
+    // The chain the host described cannot be longer than w x h implies, and its
+    // offset has to start inside the decoded-texel area: both values are read
+    // back out of the buffer, and a level address built from a stale one lands
+    // outside it -- which on the device is a lost device, not a black texel.
+    int nlv = tab[slot].nlevels > 0 ? tab[slot].nlevels : 1;
+    const int chain_levels = tex_chain_levels(w, h);
+    if (nlv > chain_levels)
+        nlv = chain_levels;
+    if (tab[slot].offset < 0 || tab[slot].offset >= kTexDataBytesMax)
+        return 0;
+    const long long data_off = tex_tab + kMaxTextures * 40 + tab[slot].offset;
     // Texels hold `tch` floats, not always four: the host stores only the
     // channels the file carries (three for RGB, four when it has an alpha),
     // which is how the same arena budget holds a level twice as wide.
@@ -2195,17 +2304,19 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
     // one whose `cttz.elts` intrinsic clspv cannot lower.
     for (int li = 0; li < 2; ++li) {
         const float levelweight = li == 0 ? levw0 : levw1;
-        const int lv            = li == 0 ? lv0 : lv1;
+        int lv                  = li == 0 ? lv0 : lv1;
         // Levels are stored back to back, each half the size of the one before.
-        long long lv_off = tab[slot].offset;
+        // A level the chain does not carry (a stale `nlevels`, or a chain the
+        // host truncated) falls back to level 0 rather than pointing past it.
         int lw = w, lh = h;
-        for (int k = 0; k < lv; ++k) {
-            lv_off += (long long)(lw * lh) * tch * 4;
-            lw = lw > 1 ? lw >> 1 : 1;
-            lh = lh > 1 ? lh >> 1 : 1;
+        GlobalFloatCPtr lvl = tex_level_ptr(block, data_off, w, h, tch, nlv, lv,
+                                            &lw, &lh);
+        if (!lvl) {
+            lv  = 0;
+            lvl = tex_level_ptr(block, data_off, w, h, tch, nlv, 0, &lw, &lh);
+            if (!lvl)
+                return 0;
         }
-        GlobalFloatCPtr lvl = (GlobalFloatCPtr)(block + tex_tab
-                                                + kMaxTextures * 40 + lv_off);
 
         // The interpolation choice is per level, not per tap, so it is a plain
         // branch outside the tap loop.
@@ -2246,9 +2357,11 @@ osl_texture(GlobalPtr sg, unsigned long long namehash, GlobalPtr opt,
         out[c] = acc[c];
     } else {
         // Mip 0 only: one bilinear tap, same black wrap as the blended path.
-        GlobalFloatCPtr lvl = (GlobalFloatCPtr)(block + tex_tab
-                                         + kMaxTextures * 40
-                                         + tab[slot].offset);
+        int lw0 = w, lh0 = h;
+        GlobalFloatCPtr lvl = tex_level_ptr(block, data_off, w, h, tch, nlv, 0,
+                                            &lw0, &lh0);
+        if (!lvl)
+            return 0;
         for (int c = 0; c < nchannels; ++c)
             out[c] = bilinear_tap_black(w, h, lvl, tch, c, s, t);
     }

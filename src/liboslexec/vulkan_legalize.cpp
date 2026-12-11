@@ -125,6 +125,9 @@ private:
     llvm::Function* arenaAllocFn();
     bool isKernel() const;
     llvm::Function* kernelScratchFn();
+    /// Which bodies have to be handed an arena base of their own -- see
+    /// `findBaseNeedingFunctions()`.
+    void findBaseNeedingFunctions();
 
     llvm::Module& M;
     llvm::LLVMContext& m_ctx;
@@ -134,6 +137,13 @@ private:
     /// Next free offset in a kernel's per-invocation scratch block; reset for
     /// every function body (see `isKernel`).
     uint64_t m_scratch_off = 0;
+    /// The arena base handed to the body being rebuilt as its extra trailing
+    /// argument, when it has one (see `m_needs_base`).
+    llvm::Value* m_cur_base = nullptr;
+    /// Bodies that are entered without an arena base of their own, keep a
+    /// stack object in their (optimized) body, and therefore get one appended
+    /// to their signature.
+    std::set<llvm::Function*> m_needs_base;
 
     llvm::DenseMap<llvm::Type*, llvm::Type*> m_types;
     std::map<llvm::Value*, llvm::Value*> m_values;  // old -> new
@@ -175,6 +185,13 @@ static const char* kArenaAllocName = "osl_vk_arena_alloc";
 
 llvm::Value* Retyper::arenaBase()
 {
+    // A body that has no device pointer in argument 0 but does keep a stack
+    // object is handed the caller's arena base as an extra trailing argument
+    // (see `findBaseNeedingFunctions`).  That is the only spelling that is
+    // correct: the base has to be *this invocation's* ShadeBlock, not the
+    // buffer, because `osl_vk_arena_alloc` bumps a cursor stored inside it.
+    if (m_cur_base)
+        return m_cur_base;
     if (m_new_fn && !m_new_fn->arg_empty()) {
         auto* PT = llvm::cast<llvm::PointerType>(m_new_fn->getArg(0)->getType());
         if (PT->getAddressSpace() != device_pointer_as())
@@ -759,6 +776,23 @@ llvm::Value* Retyper::recreate(llvm::Instruction& I, llvm::IRBuilder<>& B,
                 AI.getName());
         }
         unsigned AS = cast<PointerType>(mapType(AI.getType()))->getAddressSpace();
+        if (AS == device_pointer_as()) {
+            // Nothing above could give this body an arena, so there is no legal
+            // spelling for this object: SPIR-V has no address-space cast, and the
+            // backend turns a device-address-space `alloca` into `OpVariable` in
+            // the `Function` storage class carrying a physical-storage-buffer
+            // pointer type -- invalid on its face ("Storage class must match
+            // result type storage class") and a lost device when submitted.
+            // Name it instead of emitting it.
+            log += std::string("alloca in ") + m_new_fn->getName().str()
+                   + " has no arena base to allocate from\n";
+            if (getenv("OSL_VULKAN_LEGALIZE_TRACE"))
+                fprintf(stderr,
+                        "[legalize] no arena base for the alloca in %s: the "
+                        "module would be invalid SPIR-V\n",
+                        m_new_fn->getName().str().c_str());
+            return nullptr;
+        }
         AllocaInst* NA = B.CreateAlloca(ET, AS,
                                         AI.isArrayAllocation() ? arg(0) : nullptr,
                                         AI.getName());
@@ -1060,6 +1094,19 @@ llvm::Value* Retyper::recreate(llvm::Instruction& I, llvm::IRBuilder<>& B,
             FT     = cast<FunctionType>(mapType(CI.getFunctionType()));
         }
 
+        // A callee that was given an extra trailing arena-base argument takes
+        // this body's base.
+        if (auto* OldCallee = dyn_cast<Function>(CI.getCalledOperand()))
+            if (m_needs_base.count(OldCallee)) {
+                if (!m_cur_base) {
+                    log += std::string("call to ") + OldCallee->getName().str()
+                           + " from " + m_new_fn->getName().str()
+                           + " needs an arena base and has none to pass\n";
+                    return nullptr;
+                }
+                args.push_back(m_cur_base);
+            }
+
         CallInst* NC = B.CreateCall(FT, callee, args, CI.getName());
         NC->setCallingConv(CI.getCallingConv());
         NC->setTailCallKind(CI.getTailCallKind());
@@ -1117,6 +1164,22 @@ llvm::Value* Retyper::recreate(llvm::Instruction& I, llvm::IRBuilder<>& B,
         auto& FI = cast<FenceInst>(I);
         return B.CreateFence(FI.getOrdering(), FI.getSyncScopeID());
     }
+    case Instruction::Freeze: {
+        // `freeze` has no SPIR-V form and needs none: it only exists to pin a
+        // poison value to *some* fixed value, and the operand already is one
+        // once the operation that produced it is frozen in place.  Rebuilding
+        // the operand is the same choice the reference backend makes.
+        //
+        // It reaches this pass from the optimizer rather than from source: a
+        // guard like `floori()`'s (a float-to-int conversion has to be kept in
+        // range) makes instcombine wrap the converted value in a freeze when it
+        // cannot prove the range itself, and the whole group then failed to
+        // legalize with "unsupported instruction: freeze".
+        llvm::Value* V = arg(0);
+        if (!V || !V->getType()->isSized())
+            return nullptr;
+        return V;
+    }
     default:
         log += std::string("unsupported instruction: ") + I.getOpcodeName()
                + "\n";
@@ -1133,6 +1196,18 @@ bool Retyper::rebuildBody(llvm::Function* oldfn, llvm::Function* newfn,
 
     // Each function body claims its own scratch offsets (see m_scratch_off).
     m_scratch_off = 0;
+
+    // The base this body can hand out: its own threaded argument if it has one,
+    // otherwise argument 0 when that is a device pointer (the kernel
+    // convention).  Call sites below append it for callees that need one.
+    m_cur_base = nullptr;
+    if (m_needs_base.count(oldfn)) {
+        m_cur_base = newfn->getArg(newfn->arg_size() - 1);
+    } else if (!newfn->arg_empty()) {
+        if (auto* PT = dyn_cast<PointerType>(newfn->getArg(0)->getType()))
+            if (PT->getAddressSpace() == device_pointer_as())
+                m_cur_base = newfn->getArg(0);
+    }
 
     // Blocks first, so branch targets resolve.
     std::vector<BasicBlock*> newblocks;
@@ -1223,6 +1298,90 @@ bool Retyper::rebuildBody(llvm::Function* oldfn, llvm::Function* newfn,
     return true;
 }
 
+/// Decide which bodies have to be handed an arena base as an extra argument.
+///
+/// An `alloca` becomes a call to `osl_vk_arena_alloc(base, size, align)`, and
+/// `base` has to be *this invocation's* ShadeBlock: the allocator bumps a cursor
+/// that lives inside it, so the buffer's base address is not a substitute (every
+/// invocation would fight over the first block's cursor).  A body the compiler
+/// emitted with `sg` first already has that pointer; anything else has to be
+/// given one by its caller, which makes the property transitive over the call
+/// graph and the answer a fixpoint.
+///
+/// Only unoptimized IR ever lands in the set: with `-O2` SROA and the inliner
+/// take every stack object whose address escapes with them, and a shipped
+/// module's signatures do not change.  Without this, such a body legalizes into
+/// `OpVariable` in the `Function` storage class carrying a
+/// physical-storage-buffer pointer type, which is invalid SPIR-V on its face
+/// ("Storage class must match result type storage class") and loses the device
+/// when submitted.
+void Retyper::findBaseNeedingFunctions()
+{
+    using namespace llvm;
+
+    std::vector<Function*> cands;
+    for (auto& F : M) {
+        if (F.isDeclaration() || F.isVarArg() || is_kernel_function(F.getName()))
+            continue;
+        // A body whose address is taken is called indirectly, and an indirect
+        // call carries its own signature: appending an argument to the callee
+        // would leave that call site short one operand.
+        if (F.hasAddressTaken())
+            continue;
+        bool has_base_arg = false;
+        if (!F.arg_empty()) {
+            // Exactly the address spaces `mapType` maps onto the device one: a
+            // body whose first argument is already device-visible needs nothing
+            // appended, and must not get an argument it would have to ignore.
+            // Address space 11 only joins them in the physical-addressing build
+            // (`mapType` refuses to mix the two models).
+            if (auto* PT = dyn_cast<PointerType>(F.getArg(0)->getType())) {
+                const unsigned A = PT->getAddressSpace();
+                has_base_arg = A == 0 || A == 1
+                               || (A == 11 && device_pointer_as() == 14)
+                               || A == device_pointer_as();
+            }
+        }
+        if (has_base_arg)
+            continue;
+        cands.push_back(&F);
+        for (auto& BB : F)
+            for (auto& I : BB)
+                if (isa<AllocaInst>(I)) {
+                    m_needs_base.insert(&F);
+                    break;
+                }
+    }
+
+    // Propagate: a body that calls one of these needs the base as well, to have
+    // something to pass along.  Monotone, so it terminates at the number of
+    // candidates.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (auto* F : cands) {
+            if (m_needs_base.count(F))
+                continue;
+            for (auto& BB : *F)
+                for (auto& I : BB)
+                    if (auto* CI = dyn_cast<CallBase>(&I))
+                        if (auto* Callee = dyn_cast<Function>(CI->getCalledOperand()))
+                            if (m_needs_base.count(Callee)) {
+                                m_needs_base.insert(F);
+                                changed = true;
+                                break;
+                            }
+        }
+    }
+    if (!m_needs_base.empty() && getenv("OSL_VULKAN_LEGALIZE_TRACE")) {
+        fprintf(stderr, "[legalize] %u bodies need a threaded arena base\n",
+                (unsigned)m_needs_base.size());
+        for (auto* F : m_needs_base)
+            fprintf(stderr, "[legalize]   base -> %s\n",
+                    F->getName().str().c_str());
+    }
+}
+
 bool Retyper::run(std::string& log)
 {
     using namespace llvm;
@@ -1233,6 +1392,11 @@ bool Retyper::run(std::string& log)
     // is a different object, and arenaBase() has to hand out the new one.
     m_arena_global = M.getGlobalVariable("osl_vk_arena");
     m_phys_base    = M.getFunction("osl_vk_phys_base");
+
+    // Which bodies have to be given an arena base before anything is rebuilt:
+    // the answer is a property of the incoming IR, and it decides the
+    // signatures created in step 2.
+    findBaseNeedingFunctions();
 
     // 1. Retype globals (external ones can be mutated in place).
     std::vector<GlobalVariable*> gvs;
@@ -1313,9 +1477,17 @@ bool Retyper::run(std::string& log)
     }
 
     for (auto* F : defs) {
-        Function* NF = Function::Create(
-            cast<FunctionType>(mapType(F->getFunctionType())), F->getLinkage(),
-            F->getAddressSpace(), F->getName() + ".vulkan", &M);
+        FunctionType* NFT = cast<FunctionType>(mapType(F->getFunctionType()));
+        // A body that has to be handed an arena base carries it as a trailing
+        // argument, so that its call sites can pass their own along.
+        if (m_needs_base.count(F)) {
+            SmallVector<Type*, 8> ps(NFT->param_begin(), NFT->param_end());
+            ps.push_back(PointerType::get(m_ctx, device_pointer_as()));
+            NFT = FunctionType::get(NFT->getReturnType(), ps, NFT->isVarArg());
+        }
+        Function* NF = Function::Create(NFT, F->getLinkage(),
+                                        F->getAddressSpace(),
+                                        F->getName() + ".vulkan", &M);
         NF->copyAttributesFrom(F);
         NF->setCallingConv(F->getCallingConv());
         NF->setVisibility(F->getVisibility());
@@ -1331,6 +1503,8 @@ bool Retyper::run(std::string& log)
             NF->getArg(i)->setName(F->getArg(i)->getName());
             m_values[F->getArg(i)] = NF->getArg(i);
         }
+        if (m_needs_base.count(F))
+            NF->getArg(NF->arg_size() - 1)->setName("osl.base");
         m_functions[F] = NF;
         m_values[F]    = NF;
     }

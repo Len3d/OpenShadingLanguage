@@ -171,7 +171,14 @@ struct ShaderGlobals {
 /// small parameter array; 256 B leaves room for a handful of them (closure
 /// add/mul chains included) and keeps the per-invocation footprint small
 /// enough that a full frame's blocks still fit in one buffer.
-static const int kClosurePoolSize = 256;
+///
+/// 256 B is not enough for the material library the testsuite actually uses:
+/// `render-background`'s `ward` spheres hand the allocator 1492 refused
+/// allocations on the very first bounce (the cursor saturates at 239 and every
+/// later bump returns the front of the pool, so unrelated nodes share an
+/// address and the walker follows a self-referential graph).  The pool is sized
+/// from that measurement with room to spare.
+static const int kClosurePoolSize = 1024;
 
 /// Bytes reserved per invocation for the group's "group data" block.
 ///
@@ -221,6 +228,13 @@ struct ShadeBlock {
     /// whose pool is big enough.
     int arena_high;
     int arena_over;
+    /// Number of closure-graph walks that hit the step bound and gave up.
+    ///
+    /// A graph that revisits a node (a self-referential pool, or a composite
+    /// whose `next` points back into the chain) makes the walker loop forever,
+    /// and an unbounded loop on this driver surfaces as a lost device rather
+    /// than as a wrong frame.  The bound turns that into a counted bail-out.
+    int walker_bail;
 };
 
 /// Bytes an invocation may bump out of `closure_pool`.
@@ -244,6 +258,7 @@ static const int kGroupDataOffset =
 /// `ShaderGlobals*` (see kOffPool in vulkan_shadeops.cpp).
 static const int kArenaHighOffset = kGroupDataOffset + kGroupDataSize;
 static const int kArenaOverOffset = kArenaHighOffset + 4;
+static const int kArenaWalkOffset = kArenaOverOffset + 4;
 
 /// Distance between consecutive ShadeBlocks, rounded up so every block starts
 /// on a 16-byte boundary (storage-buffer friendly, and keeps `sg` -- which

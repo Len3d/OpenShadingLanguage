@@ -3325,6 +3325,45 @@ struct ClosureAddVK {
 /// frame body, so this one carries a distinct name.
 static const long long kOffPoolClosure = 320;
 
+/// Steps a closure-graph walk may take before it is treated as a cycle.
+///
+/// A material's graph is a shallow tree of composites -- the widest group in
+/// the testsuite (`mx-furnace`) nests well under a hundred nodes -- so this is
+/// far above anything legitimate and still finite.
+static const int kWalkStepLimit = 512;
+
+/// ShadeBlock field that counts the walks which hit `kWalkStepLimit`
+/// (osl_vk_abi::kArenaWalkOffset, spelled out here because this translation
+/// unit only ever holds a `ShaderGlobals*`).
+static const long long kOffWalkCount = 1416;
+
+inline void arena_note_walk(VK_GLOBAL ShaderGlobals* sg)
+{
+    VK_GLOBAL int* c = (VK_GLOBAL int*)((GlobalPtr)sg + kOffWalkCount);
+    *c               = *c + 1;
+}
+
+/// Bytes the bump allocator may hand out (vulkan_types.h: kArenaCapacity, i.e.
+/// kClosurePoolSize).  Nothing but a node of this pool is addressable through
+/// an offset the runtime reads back out of memory.
+static const long long kPoolCapacity = 1024;
+
+/// Is `off` an offset this invocation's pool can actually resolve?
+///
+/// Every closure node the walkers follow is an offset that came out of memory:
+/// the shader's `Ci` (`kOffCi`), or a `next` / branch link stored inside another
+/// node.  Nothing validates them on the way in, so
+/// `sg + kOffPoolClosure + off` with an out-of-range `off` forms a pointer
+/// outside this ShadeBlock -- past `groupdata`, past the accounting fields, past
+/// the next pixel's block, and for a value large enough, outside the storage
+/// buffer.  A dereference there is a GPU page fault, which the driver reports as
+/// VK_ERROR_DEVICE_LOST with no address and no shader, so the walk has to stop
+/// before it reads: treat it as the same bail-out a cycle produces and count it.
+inline bool arena_off_ok(long long off)
+{
+    return off >= 0 && off < kPoolCapacity;
+}
+
 
 /// Fill one flattened component from its pool node.
 ///
@@ -3519,6 +3558,12 @@ inline Vec3 layer_alpha_vk (VK_GLOBAL ShaderGlobals* sg,
     Vec3 branch   = mk (1.0f, 1.0f, 1.0f);
 
     for (;;) {
+        if (cur >= 0 && !arena_off_ok(cur)) {
+            // A link outside the pool: stop before it becomes a pointer (see
+            // arena_off_ok()).
+            arena_note_walk(sg);
+            return acc;
+        }
         if (cur >= 0) {
             GlobalCPtr node = (GlobalCPtr)sg + kOffPoolClosure + cur;
             const int id    = *(VK_GLOBAL const int*)node;
@@ -4298,6 +4343,13 @@ med_data_vk (VK_GLOBAL ShaderGlobals* sg, VK_GLOBAL const FrameParams* fp,
     Vec3 branch   = mk (1.0f, 1.0f, 1.0f);
 
     for (;;) {
+        if (cur >= 0 && !arena_off_ok(cur)) {
+            // A link outside the pool: stop before it becomes a pointer (see
+            // arena_off_ok()).  The caller sees the parameters so far, which is
+            // what a mixed-toward-zero weight would have produced anyway.
+            arena_note_walk(sg);
+            return;
+        }
         if (cur >= 0) {
             GlobalCPtr node = (GlobalCPtr)sg + kOffPoolClosure + cur;
             const int id    = *(VK_GLOBAL const int*)node;
@@ -4450,12 +4502,25 @@ collect_closure_entries (VK_GLOBAL ShaderGlobals* sg,
     long long cur = root;
     Vec3 branch   = mk (1.0f, 1.0f, 1.0f);
     int n         = 0;
+    int steps     = 0;
     // The CPU resolves a dielectric's eta and energy table from
     // `sg.backfacing` (bsdf_dielectric_impl.h:257, :266-276), which the hit
     // stage already stored in the shader globals.
     const int backside = sg->backfacing;
 
     for (;;) {
+        if (++steps > kWalkStepLimit) {
+            // A graph this deep is a cycle, not a material: stop while the
+            // stack and the pointer arithmetic are still inside the block.
+            arena_note_walk(sg);
+            break;
+        }
+        if (cur >= 0 && !arena_off_ok(cur)) {
+            // A link outside the pool (see arena_off_ok()): the components
+            // gathered so far are all that can be read.
+            arena_note_walk(sg);
+            break;
+        }
         if (cur >= 0) {
             GlobalCPtr node = (GlobalCPtr)sg + kOffPoolClosure + cur;
             const int id    = *(VK_GLOBAL const int*)node;
@@ -5691,6 +5756,13 @@ inline Vec3 background_closure_color(VK_GLOBAL ShaderGlobals* sg, long long root
     long long cur = root;
     Vec3 branch   = mk(1.0f, 1.0f, 1.0f);
     for (;;) {
+        if (cur >= 0 && !arena_off_ok(cur)) {
+            // A link outside the pool: stop before it becomes a pointer (see
+            // arena_off_ok()).  A background that cannot be summed keeps the
+            // colour gathered so far rather than black.
+            arena_note_walk(sg);
+            return acc;
+        }
         if (cur >= 0) {
             GlobalCPtr node = (GlobalCPtr)sg + kOffPoolClosure + cur;
             const int id    = *(VK_GLOBAL const int*)node;
@@ -6528,8 +6600,14 @@ wave_shade_body(GlobalPtr base, GlobalPtr slice, unsigned pix)
         if ((pending & 2) && wf_icp(base, p->wf_vis_l)[pix]) {
             // Nothing between the surface and the light: shade the point on the
             // light and multiply in its emission, as the megakernel did inline.
-            const int lid           = wf_icp(base, p->wf_l_lid)[pix];
-            const int lightShaderID = tri_shader[lid];
+            const int lid = wf_icp(base, p->wf_l_lid)[pix];
+            // `lid` is a light triangle id that came back out of memory: the
+            // shadow pass stores whatever the hit stage reported, and
+            // `tri_shader[lid]` is the first dereference it drives.  An id
+            // outside the list is not this pixel's light, so treat it as "no
+            // shader" -- the same answer an unshaded triangle gives.
+            const int lightShaderID
+                = (lid >= 0 && lid < scene.ntris) ? tri_shader[lid] : -1;
             if (lightShaderID >= 0) {
                 Ray sray;
                 sray.origin
@@ -6689,7 +6767,8 @@ wave_shade_body(GlobalPtr base, GlobalPtr slice, unsigned pix)
             }
         }
 
-        const int shaderID = tri_shader[hit.id];
+        const int shaderID
+            = (hit.id >= 0 && hit.id < scene.ntris) ? tri_shader[hit.id] : -1;
         if (shaderID >= 0) {
             // Which kind of ray produced this hit, as `raytype("...")` sees it.
             // The CPU sets `sg.raytype = r.raytype` (simpleraytracer.cpp:961),

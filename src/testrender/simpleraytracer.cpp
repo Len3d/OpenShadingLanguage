@@ -1301,7 +1301,7 @@ namespace {
 // authority (vulkan_abi_check.cpp static_asserts it against OSL::ShaderGlobals
 // at build time); it is repeated here because that header is internal to
 // liboslexec and not installed.
-const size_t kShadeBlockStride = 656;
+const size_t kShadeBlockStride = 1424;
 
 }  // namespace
 
@@ -2879,6 +2879,21 @@ SimpleRaytracer::render_vulkan_frame(int xres, int yres)
                               nmat * sizeof(int), err)) {
                 errhandler().errorfmt(
                     "[vulkan] sample {}: material counter upload failed: {}", s,
+                    err);
+                return false;
+            }
+        }
+        // The indirect-dispatch triples are armed by `osl_vk_wave_bucket_tail`
+        // for the *next* wave, so nothing arms them for the first one.  A fresh
+        // storage buffer holds whatever the driver's allocator last put there,
+        // and a group count that is not what the bucket can hold asks for a wave
+        // that runs for minutes.  Zero them with the cursors.
+        {
+            std::vector<unsigned> zero_args(nmat * 3, 0u);
+            if (!m_vk->upload(wf_dispatch_args, zero_args.data(),
+                              zero_args.size() * sizeof(unsigned), err)) {
+                errhandler().errorfmt(
+                    "[vulkan] sample {}: dispatch argument upload failed: {}", s,
                     err);
                 return false;
             }
