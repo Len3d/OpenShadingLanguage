@@ -1458,7 +1458,7 @@ bool Retyper::run(std::string& log)
         fprintf(stderr, "[legalize] decls=%zu defs=%zu\n", decls.size(),
                 defs.size());
         for (auto* F : defs)
-            fprintf(stderr, "[legalize]   def %s args=%u\n",
+            fprintf(stderr, "[legalize]   def %s args=%zu\n",
                     F->getName().str().c_str(), F->arg_size());
     }
 

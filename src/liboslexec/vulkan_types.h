@@ -357,7 +357,7 @@ struct FrameParams {
     /// sampling (NEE) walks this list the same way the CPU tracer does.
     long long lightprim_offset;
     int num_lightprims;
-    int pad_light;
+    int pad_light;  ///< padding to the next 8-byte member; always 0
     /// One float per primitive: the surface area of the mesh that primitive
     /// belongs to.  testrender puts this into sg->surfacearea
     /// (simpleraytracer.cpp:945) and emitter.osl divides the light power by it,

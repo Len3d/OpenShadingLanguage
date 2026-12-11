@@ -6862,28 +6862,11 @@ wave_shade_body(GlobalPtr base, GlobalPtr slice, unsigned pix)
                     }
                 }
             }
-            {
-                VK_GLOBAL int* dd = wf_ip(base, p->wf_dbg)
-                                    + pix * kDbgIntsPerPixel;
-                const Vec3 sp     = load_vec(&sg->P);
-                dd[52]            = (int)(sp.x * 1e4f);
-                dd[53]            = (int)(sp.y * 1e4f);
-                dd[54]            = (int)(sp.z * 1e4f);
-                dd[55] = (int)(*(GlobalI64)((GlobalPtr)sg + kOffRenderstate));
-            }
             // One random triple per bounce, exactly where the CPU takes it
             // (simpleraytracer.cpp:1131-1135): NEE and the BSDF sample both
             // consume it, so it has to be drawn once, before either.
             Vec3 s3 = sampler.get();
             float xsv = s3.x, ysv = s3.y;
-            {
-                // The raw draw, captured where nothing later overwrites it.
-                VK_GLOBAL int* dd = wf_ip(base, p->wf_dbg)
-                                    + pix * kDbgIntsPerPixel;
-                dd[67]            = (int)(s3.x * 1e7f);
-                dd[68]            = (int)(s3.y * 1e7f);
-                dd[69]            = (int)(s3.z * 1e7f);
-            }
 
             // Is the surface we hit one of the light primitives?
             int lid_of_hit = -1;
